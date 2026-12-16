@@ -13,6 +13,7 @@ PROFILE = {'jurisdiction': 'Australia', 'currency': 'AUD', 'marginal_tax_rate': 
 BENCH = {'name': 'Macquarie Savings', 'rate_pct': 5.5, 'url': 'https://www.macquarie.com.au/savings',
          'conditions': 'ongoing, no conditions'}
 WMX = {'price': 1.55, 'income_per_unit_run_rate_annual': 0.0816, 'income_per_unit_trailing_12m': 0.0698,
+       'quote_currency': 'AUD', 'income_currency': 'AUD',
        'payments_per_year': 12, 'round_trip_cost_pct': 0.805, 'holding_years': 1,
        'franking_company_tax_rate_pct': 30, 'franked_share_pct': 100, 'cash_benchmark': BENCH,
        'stress_scenarios': [{'name': 'Bad year', 'capital_change_pct': -20, 'income_change_pct': -30}]}
@@ -23,6 +24,23 @@ def warned(result, text):
 
 
 class TestParse(unittest.TestCase):
+    def test_fx_validation(self):
+        inputs = dict(WMX, quote_currency='USD', income_currency='USD')
+        for bad in ({'source': ''}, {'as_of': '2026-02-30'}, {'pair': 'AUD per USD'},
+                    {'value': 0}, {'value': -1}, {'value': float('inf')}, {'value': float('nan')}):
+            fx = {'value': .65, 'source': 'https://example.org', 'pair': 'USD per AUD',
+                  'as_of': '2026-12-11', **bad}
+            result = metrics.compute(dict(inputs, quote_units_per_profile_currency=fx), PROFILE)
+            self.assertNotIn('units', result['values'])
+            self.assertTrue(warned(result, 'FX evidence'))
+        for code in (None, 'EUR'):
+            mixed = dict(inputs, income_currency=code)
+            result = metrics.compute(mixed, PROFILE)
+            self.assertNotIn('breakeven_price_vs_cash', result['values'])
+            self.assertNotIn('gross_yield_pct', result['values'])
+            direct = metrics.compute(dict(mixed, gross_cash_yield_pct=4), PROFILE)
+            self.assertEqual(direct['values']['gross_yield_pct'], 4)
+
     def test_num(self):
         self.assertEqual(metrics.num(1.55), 1.55)
         self.assertEqual(metrics.num('A$1.55'), 1.55)

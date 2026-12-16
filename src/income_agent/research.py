@@ -81,6 +81,14 @@ STEPS = [
         'Units: percentages as percentage points (4.85, not 0.0485); money per unit in the '
         'quote currency in dollars, not cents (0.0812, not 8.12).\n'
         '- price: latest unit price or NAV, with its date.\n'
+        '- Include top-level quote_currency (actual trading ISO code) and income_currency '
+        '(ISO code shared by both annual per-unit income fields). Only supply income in '
+        'quote currency. Omit mismatched payouts unless you document the conversion with '
+        'dated sources and arithmetic. For foreign prices include top-level '
+        'quote_units_per_profile_currency as {"value": number, "pair": "USD per AUD", '
+        '"as_of": "YYYY-MM-DD", "source": "https://..."} using the actual quote per '
+        'investor currency, preferably central bank on price date or prior business day. '
+        'Use null for unknowns. Never guess or reverse the pair.\n'
         '- income_per_unit_trailing_12m: list the most recent distribution declarations up to '
         'the research date, one per payment period (12 for monthly, 4 for quarterly), '
         'including a declared payout whose ex-date has passed but which is not paid yet. Put '
@@ -346,6 +354,9 @@ def _parse_figures(text):
              f'sums {t12["count"]:g} declarations but payments_per_year is {payments:g} '
              '(double-counted or missing payout?)')
     out = {'fields': fields}
+    for key in ('quote_currency', 'income_currency', 'quote_units_per_profile_currency'):
+        if key in data:
+            out[key] = data[key]
 
     bench = data.get('cash_benchmark')
     if isinstance(bench, dict):
@@ -429,6 +440,23 @@ def merge_figures(inputs, figures):
         prov[key] = {'value': fv, 'source': item['source'], 'as_of': item['as_of'],
                      'note': item.get('note', '')[:300]}
 
+    # Currency metadata belongs to the selected figures, never to a conflicting
+    # summary replacement. A summary alone cannot establish an FX observation.
+    fx_key = 'quote_units_per_profile_currency'
+    supplied = inputs.pop(fx_key, None)
+    fx = figures.get(fx_key)
+    if 'quote_currency' in figures or 'income_currency' in figures or fx is not None:
+        inputs['quote_currency'] = figures.get('quote_currency') if 'price' in prov else None
+        inputs['income_currency'] = figures.get('income_currency')
+        for key in ('income_per_unit_trailing_12m', 'income_per_unit_run_rate_annual'):
+            if key not in prov and metrics.num(inputs.get(key)) is not None:
+                warnings.append(f'{key} omitted because its currency lacks key figure evidence.')
+                inputs[key] = None
+        if supplied is not None and supplied != fx:
+            warnings.append('Summary FX conflicts with key figures. Conversion omitted.')
+        elif isinstance(fx, dict) and 'price' in prov:
+            inputs[fx_key] = fx
+
     fb = figures.get('cash_benchmark')
     if isinstance(fb, dict) and usable(fb.get('url'), fb.get('as_of'), 'cash_benchmark'):
         sb = inputs.get('cash_benchmark') if isinstance(inputs.get('cash_benchmark'), dict) else {}
@@ -510,6 +538,9 @@ SUMMARY_SCHEMA = """{
  "confidence": "low|medium|high",
  "sources": [{"title": "", "url": "https://..."}],
  "metrics_inputs": {
+  "quote_currency": "ISO trading currency from key figures or null",
+  "income_currency": "ISO currency of both annual per-unit figures, must match quote or omit per-unit income",
+  "quote_units_per_profile_currency": "copy exact key figures object (value, pair as quote per investor, as_of, source) or null",
   "price": "number, currency units per unit (dollars, NOT cents) or null",
   "capital": "number, example capital, default 100000",
   "income_per_unit_trailing_12m": "number, dollars per unit paid in the last 12 months or null",
@@ -625,6 +656,13 @@ def parse_summary(text, fallback_sources, profile=None, idea=None, figures=None)
         if not isinstance(data.get(key), str) or not data[key].strip():
             data[key] = 'Not stated'
     inputs = data.get('metrics_inputs')
+    if isinstance(inputs, dict):
+        if not figures:
+            inputs.pop('quote_units_per_profile_currency', None)
+        # New summaries of old notes may return explicit null placeholders.
+        if not inputs.get('quote_currency') and not inputs.get('income_currency'):
+            inputs.pop('quote_currency', None)
+            inputs.pop('income_currency', None)
     extra = []
     if figures:
         inputs, extra = merge_figures(inputs, figures)

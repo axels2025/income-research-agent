@@ -14,6 +14,8 @@ fractions (0.32). Inputs are never rescaled; implausible values only raise warni
 
 import math
 import re
+from datetime import date
+from urllib.parse import urlsplit
 
 DEFAULT_MARGINAL_RATE = 0.32
 DEFAULT_SENSITIVITY_RATES = [0.0, 0.32, 0.47]
@@ -119,6 +121,28 @@ def _money(x, currency=''):
     return f'{sign}{currency}{abs(x):,.0f}'
 
 
+def _currency(value):
+    return value if isinstance(value, str) and re.fullmatch('[A-Z]{3}', value) else ''
+
+
+def _fx_rate(fx, quote, home):
+    if not isinstance(fx, dict) or fx.get('pair') != f'{quote} per {home}':
+        return None
+    rate = fx.get('value')
+    if type(rate) not in (int, float) or not num(rate) or rate <= 0:
+        return None
+    source = str(fx.get('source'))
+    try:
+        day = str(fx.get('as_of'))
+        if date.fromisoformat(day).isoformat() != day:
+            return None
+        if re.fullmatch(r'https://\S{1,492}', source) and urlsplit(source).hostname:
+            return rate
+    except ValueError:
+        pass
+    return None
+
+
 def _round(x, digits=4):
     return None if x is None else round(x, digits)
 
@@ -173,6 +197,23 @@ def _compute(inputs, profile, report, idea, warnings):
         capital = DEFAULT_CAPITAL
     trailing = field('income_per_unit_trailing_12m')
     run_rate = field('income_per_unit_run_rate_annual')
+    quote = _currency(inputs.get('quote_currency'))
+    home = _currency(currency.upper())
+    prefix = quote + ' ' if quote else ''
+    fx = inputs.get('quote_units_per_profile_currency')
+    sizing = []
+    if price is not None:
+        if not quote:
+            warnings.append('Quote currency unknown. Units omitted.')
+        if 'quote_currency' in inputs or 'income_currency' in inputs:
+            if not quote or _currency(inputs.get('income_currency')) != quote:
+                warnings.append('Income currency unknown or mismatched. Per-unit yields omitted.')
+                trailing = run_rate = None
+        else:
+            sizing.append('Legacy figures assume income and price share a currency.')
+        if quote != home or not quote:
+            sizing.append('Portfolio income assumes full deployment and unchanged FX. '
+                          'Only stated costs are included.')
     payments = field('payments_per_year')
     gross_input = field('gross_cash_yield_pct')
     cost = field('round_trip_cost_pct')
@@ -252,8 +293,15 @@ def _compute(inputs, profile, report, idea, warnings):
         v['cash_per_month'] = v['cash_per_year'] / 12
         if payments and payments > 0:
             v['cash_per_payment'] = v['cash_per_year'] / payments
-        if price is not None:
-            v['units'] = capital / price
+        if price is not None and quote:
+            rate = 1 if quote == home else (_fx_rate(fx, quote, home) if home else None)
+            if rate is None or not math.isfinite(capital * rate / price):
+                warnings.append('Units omitted. Missing or invalid dated FX evidence for '
+                                f'{quote} per {home}.')
+            else:
+                v['units'] = capital * rate / price
+                if quote != home:
+                    sizing.append(f'FX {rate} {quote} per {home} on {fx["as_of"]} ({fx["source"]}).')
         if cost > 0:
             v['months_to_recover_costs'] = cost / (gross / 12) if gross > 0 else None
         else:
@@ -347,7 +395,10 @@ def _compute(inputs, profile, report, idea, warnings):
             tables.append({
                 'title': f'1-year total return % after tax at {m * 100:.0f}% and costs '
                          '(income change × price change)',
-                'columns': ['Income \\ price'] + [f'Price {p:+d}%' for p in GRID_PRICE_CHANGES],
+                'columns': ['Income \\ price'] + [
+                    f'Price {p:+d}%' + (f' ({prefix}{price * (1 + p / 100):,.3f})'
+                                       if price and quote and quote != home else '')
+                    for p in GRID_PRICE_CHANGES],
                 'rows': rows})
 
     # ---- consistency checks against the model's text -------------------------------
@@ -408,7 +459,8 @@ def _compute(inputs, profile, report, idea, warnings):
         ('Break-even price vs cash', 'breakeven_price_vs_cash', 'price', mt),
         ('Months of income to repay trading costs', 'months_to_recover_costs', 'months',
          'before-tax cash income'),
-        (f'Units per {_money(capital, cur)}', 'units', 'units', ''),
+        (f'Units per {_money(capital, cur)}', 'units', 'units',
+         'Illustrative fractional units before transaction costs and FX spreads'),
         (f'Cash income per year on {_money(capital, cur)}', 'cash_per_year', 'money', 'before tax'),
         (f'Cash income per month on {_money(capital, cur)}', 'cash_per_month', 'money', 'before tax'),
         (f'Cash per payment on {_money(capital, cur)}', 'cash_per_payment', 'money', 'before tax'),
@@ -423,11 +475,11 @@ def _compute(inputs, profile, report, idea, warnings):
         elif unit == 'pp':
             text = f'{x:+.2f} pp'
         elif unit == 'price':
-            text = f'{cur}{x:,.3f}'
+            text = f'{prefix}{x:,.3f}'
         elif unit == 'months':
             text = f'{x:.1f}'
         elif unit == 'units':
-            text = f'{x:,.0f}'
+            text = f'{x:,.2f}'
         else:
             text = _money(x, cur)
         rows.append({'label': label, 'value': text, 'basis': basis})
@@ -444,7 +496,7 @@ def _compute(inputs, profile, report, idea, warnings):
     if short_option:
         assumptions.append('Option-selling payoff is non-linear: losses below the strike are not '
                            'captured by these figures.')
-    assumptions += tr_assumptions
+    assumptions += sizing + tr_assumptions
 
     return {'values': {k: _round(x) for k, x in v.items()}, 'rows': rows, 'tables': tables,
             'assumptions': assumptions, 'warnings': warnings, 'inputs': inputs}

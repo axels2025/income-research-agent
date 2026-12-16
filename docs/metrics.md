@@ -230,3 +230,28 @@ The calculator warns when:
   below the cash rate, so 4.0 % against 4.85 % does not fire, 3.5 % does);
 - key figures were dropped, ignored or conflict with the summary (see Key figures);
 - no profile was given.
+
+## Currency and illustrative units (0.10.0)
+
+The key figures note supplies the trading ISO code in `quote_currency` and
+the shared denomination of both annual per-unit amounts in `income_currency`.
+Use only matching amounts. Document any conversion in the notes or omit
+the payout. An independent percentage yield remains usable. Legacy notes
+without currency fields assume like-for-like amounts for yield only.
+Stored reports retain their original labels until regenerated.
+
+For foreign prices, `quote_units_per_profile_currency` is a JSON object
+with numeric positive finite `value`, exact `pair` such as USD per AUD,
+observation day `as_of` (YYYY-MM-DD) and HTTPS `source`. The calculator
+checks the recorded evidence without fetching the URL. A summary alone
+cannot supply a rate. Fractional units equal capital times rate divided by
+price before costs and FX spreads. Matching codes use one. Portfolio
+income assumes full deployment and constant FX, with unknown costs
+treated as zero and flagged.
+
+The mandatory synthetic PSA test uses AUD 100,000, USD 324.66, USD 12
+annual income and 0.65 USD per AUD. Expect 200.21 units and about AUD
+2,513 after 32% tax with zero costs. At release review, record foreign
+sizing as unverified in production until a sourced foreign example
+reconciles. For domestic ideas check parity, and for missing FX check
+the omission warning separately.

@@ -498,6 +498,58 @@ class TestKeyFiguresStage(Base):
     def idea_calls(self, backend, title):
         return [p for p, _ in backend.calls if f'Idea: {title}\n' in p]
 
+    def psa_report(self, mode):
+        self.TITLE = 'Public Storage PSA'
+        idea_id = self.start_idea(research.STEP_KEYS)
+        source = {'source': 'https://example.org/psa', 'as_of': '2026-12-11'}
+        figures = {'price': dict(source, value=324.66),
+                   'income_per_unit_run_rate_annual': dict(source, value=12)}
+        fx = dict(source, source='https://example.org/fx', pair='USD per AUD', value=0.65)
+        if mode != 'legacy':
+            figures.update(quote_currency='USD', income_currency='USD')
+        if mode == 'verified':
+            figures['quote_units_per_profile_currency'] = fx
+        summary = dict(SUMMARY, metrics_inputs={
+            'quote_currency': None, 'income_currency': None,
+            'cash_benchmark': {'name': 'Savings', 'rate_pct': 5.5, 'url': 'https://example.org/cash'},
+            'quote_units_per_profile_currency': fx})
+        with self.db:
+            self.db.execute("UPDATE notes SET body=? WHERE idea_id=? AND step='figures'",
+                            (json.dumps(figures), idea_id))
+            enqueue(self.db, 'summarize', self.TITLE, f'summarize:{idea_id}', idea_id, priority=40)
+        backend = FakeBackend(summary=summary)
+        self.run_ticks(self.worker(backend), 1)
+        idea = get_idea(self.db, idea_id)
+        self.assertEqual(idea['status'], 'complete')
+        return idea['report']['metrics'], Path(idea['report_path']).read_text()
+
+    def test_psa_synthetic_fx(self):
+        m, md = self.psa_report('verified')
+        v = m['values']
+        self.assertAlmostEqual(v['units'], 200.2094, places=3)
+        self.assertAlmostEqual(v['gross_yield_pct'], 1200 / 324.66, places=3)
+        self.assertAlmostEqual(v['after_tax_yield_pct'], 816 / 324.66, places=3)
+        self.assertAlmostEqual(v['cash_per_year'] * .68, 2513, delta=1)
+        for text in ('USD 316.500', 'USD 328.642', 'A$3,696', '200.21',
+                     '0.65 USD per AUD on 2026-12-11', 'https://example.org/fx',
+                     'fractional units', 'unchanged FX'):
+            self.assertIn(text, md)
+        for price in ('259.728', '292.194', '324.660', '357.126'):
+            self.assertIn(f'(USD {price})', md)
+        self.assertNotIn('A$328.642', md)
+
+    def test_psa_summary_only_fx(self):
+        m, md = self.psa_report('missing')
+        self.assertNotIn('units', m['values'])
+        self.assertIn('Units omitted', md)
+        self.assertIn('USD 328.642', md)
+
+    def test_psa_legacy(self):
+        m, md = self.psa_report('legacy')
+        self.assertNotIn('units', m['values'])
+        self.assertAlmostEqual(m['values']['gross_yield_pct'], 1200 / 324.66, places=3)
+        self.assertNotIn('A$328.642', md)
+
     def test_full_pipeline_fills_key_numbers_from_figures(self):
         backend = FakeBackend(summary=SUMMARY_NO_FIGURES)
         w = self.worker(backend)

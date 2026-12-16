@@ -1,0 +1,6 @@
+#!/bin/sh
+# Supervisor: runs the research worker + dashboard and the self-improvement cycles.
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
+# The protected launcher runs selfimprove.loop and applies (or reverts) its self-updates.
+exec python3 -m selfimprove.launcher "$@"

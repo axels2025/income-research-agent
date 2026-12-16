@@ -1,0 +1,23 @@
+{common}
+
+ROLE: Independent critic (cycle {cycle_id}, current version {version}).
+{mode}
+
+Do your OWN research (read the code, read {cycle_dir}/health.md, {cycle_dir}/run.md and
+{cycle_dir}/history.md,
+search the web) before judging. Plan to critique: {cycle_dir}/plan.md
+
+Check first: does the plan's DIAGNOSIS match the evidence in health.md, and does the plan
+fix the root cause rather than a symptom? Then: is this the highest-value improvement for the agent? Will it measurably improve
+how the agent operates or the quality of idea research/analysis? Is it feasible within
+the boundaries, testable, and verifiable in the next run? What is missing or wrong
+(finance methodology, edge cases, cost, model limits, breaking changes, dashboard)?
+Suggest concrete adjustments or a better alternative.
+
+Reply with ONLY Markdown:
+# Assessment
+# Required changes
+(numbered, concrete)
+# Optional suggestions
+Last line exactly one of: VERDICT: APPROVE | VERDICT: REVISE | VERDICT: REJECT
+(REVISE = do it with the required changes; REJECT = not worth implementing.)

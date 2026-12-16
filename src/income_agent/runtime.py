@@ -1,0 +1,337 @@
+"""Worker: discover ideas → select one → research it stage by stage → executive summary."""
+
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+import fcntl
+import json
+from pathlib import Path
+import signal
+import time
+
+from income_agent import __version__, research, sources
+from income_agent.notify import digest_message, idea_message, send_telegram
+from income_agent.llm import ModelBlocked, ModelError, WebSearchUnavailable, make_backend
+from income_agent.state import (
+    claim,
+    clean_sources,
+    enqueue,
+    event,
+    finish,
+    get_control,
+    get_idea,
+    notes_for,
+    now,
+    reserve_model_call,
+    set_control,
+    set_idea_status,
+    upsert_idea,
+)
+
+
+class Blocked(RuntimeError):
+    pass
+
+
+class Deferred(RuntimeError):
+    def __init__(self, message, until):
+        super().__init__(message)
+        self.until = until
+
+
+@contextmanager
+def worker_lock(db_path):
+    Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+    with open(str(db_path) + '.worker.lock', 'a') as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError('Another worker already owns this database')
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def next_utc_midnight():
+    tomorrow = datetime.now(timezone.utc).date() + timedelta(days=1)
+    return datetime(tomorrow.year, tomorrow.month, tomorrow.day, tzinfo=timezone.utc).timestamp()
+
+
+class Worker:
+    def __init__(self, db, config, reports_dir, backend=None, fetcher=sources.fetch,
+                 notifier=send_telegram):
+        self.db = db
+        self.config = config
+        self.runtime = config['runtime']
+        self.reports_dir = Path(reports_dir)
+        self.backend = backend if backend is not None else make_backend(self.runtime)
+        self.fetcher = fetcher
+        self.notifier = notifier
+
+    # ---- scheduling -------------------------------------------------------------
+    def schedule(self):
+        db, runtime = self.db, self.runtime
+        with db:
+            set_control(db, 'heartbeat', now())
+            bucket = int(now() // (runtime['discovery_hours'] * 3600))
+            enqueue(db, 'discover', 'Discover new income ideas', f'discover:{bucket}', priority=20)
+            if get_control(db, 'discover_requested') == 'true':
+                set_control(db, 'discover_requested', 'false')
+                pending = db.execute("""SELECT 1 FROM tasks WHERE kind='discover'
+                                     AND status IN ('ready','running')""").fetchone()
+                if not pending:  # repeat clicks while one is pending don't stack up runs
+                    enqueue(db, 'discover', 'Discover new income ideas (requested)',
+                            f'discover:manual:{int(now())}', priority=15)
+            self.ensure_baselines()
+            self.select_next()
+        self.maybe_send_digest()
+
+    def ensure_baselines(self):
+        """Low-risk reference ideas from config: added once, researched before the queue."""
+        for title in self.config['discovery'].get('baseline_ideas', []):
+            idea_id = upsert_idea(self.db, {'title': title, 'category': 'fixed income',
+                                            'risk': 'low', 'score': 10,
+                                            'summary': 'Low-risk baseline every other idea has to beat.'},
+                                  origin='baseline')
+            if idea_id:
+                top = self.db.execute('SELECT COALESCE(MAX(priority),0) FROM ideas').fetchone()[0]
+                self.db.execute("UPDATE ideas SET status='queued',priority=? WHERE id=?",
+                                (top + 1, idea_id))
+                event(self.db, 'request', 'Low-risk baseline added: ' + title, idea_id)
+
+    def dashboard_url(self):
+        return self.config.get('dashboard_url', 'http://127.0.0.1:8767/')
+
+    def maybe_send_digest(self, local_now=None):
+        """Send the daily Telegram digest once per local day, after notify.daily_digest_hour."""
+        notify = self.config.get('notify', {})
+        if not notify.get('daily_digest', True):
+            return None
+        local_now = local_now or datetime.now()
+        today = local_now.date().isoformat()
+        if local_now.hour < notify.get('daily_digest_hour', 8) or get_control(self.db, 'digest_day') == today:
+            return None
+        with self.db:
+            set_control(self.db, 'digest_day', today)  # once a day, even if sending fails
+        ok, message = self.notifier(digest_message(self.db, __version__, self.dashboard_url(),
+                                                   local_now.timestamp()))
+        with self.db:
+            event(self.db, 'notify', 'Daily digest: ' + message)
+        return ok
+
+    def select_next(self):
+        """Keep exactly one idea in research. Owner-queued ideas go first, then score."""
+        db = self.db
+        if db.execute("SELECT 1 FROM ideas WHERE status='researching'").fetchone():
+            return None
+        row = db.execute(
+            """SELECT * FROM ideas WHERE status IN ('queued','discovered')
+            ORDER BY status='queued' DESC, priority DESC, score DESC, id LIMIT 1"""
+        ).fetchone()
+        if not row:
+            return None
+        set_idea_status(db, row['id'], 'researching')
+        db.execute('UPDATE ideas SET started_version=? WHERE id=?', (__version__, row['id']))
+        event(db, 'selected', f'Selected for in-depth research: {row["title"]}', row['id'])
+        self.enqueue_step(row['id'], row['title'], 0)
+        return row['id']
+
+    def enqueue_step(self, idea_id, title, index):
+        if index < len(research.STEPS):
+            key, label, _ = research.STEPS[index]
+            enqueue(self.db, 'research', f'{label}: {title}', f'research:{idea_id}:{key}',
+                    idea_id, {'step': key}, priority=40)
+        else:
+            enqueue(self.db, 'summarize', f'Executive summary: {title}',
+                    f'summarize:{idea_id}', idea_id, priority=40)
+
+    # ---- model ------------------------------------------------------------------
+    def ask(self, task, prompt, use_web, extra_instructions='', timeout=None):
+        if self.backend is None:
+            raise Blocked('Model backend is disabled (runtime.backend = "none")')
+        if get_control(self.db, 'web_search_unavailable'):
+            use_web = False
+        if not reserve_model_call(self.db, task['id'], self.runtime['max_model_calls_per_day']):
+            raise Deferred('Daily model-call allowance reached; continuing tomorrow (UTC)',
+                           next_utc_midnight())
+        try:
+            instructions = research.instructions(self.config)
+            if extra_instructions:
+                instructions += '\n\n' + extra_instructions
+            if timeout:
+                return self.backend.complete(instructions, prompt, use_web, timeout=timeout)
+            return self.backend.complete(instructions, prompt, use_web)
+        except WebSearchUnavailable as exc:
+            with self.db:
+                set_control(self.db, 'web_search_unavailable', str(exc)[:300])
+                event(self.db, 'web_search',
+                      'Codex web search is unavailable; using news/RSS evidence instead. '
+                      'Clear it from the dashboard after web search becomes available.',
+                      task['idea_id'], task['id'])
+            raise ModelError('Retrying without web search') from exc
+
+    def web_enabled(self):
+        return self.runtime['web_search'] and not get_control(self.db, 'web_search_unavailable')
+
+    def headlines(self, queries, feeds=()):
+        items, problems = sources.gather(queries, feeds, self.runtime['feed_items_per_query'],
+                                         self.fetcher)
+        if problems:
+            with self.db:
+                event(self.db, 'sources', f'{len(problems)} feed(s) unavailable: '
+                      + '; '.join(problems[:3]))
+        return items
+
+    # ---- executors --------------------------------------------------------------
+    def discover(self, task):
+        d = self.config['discovery']
+        items = self.headlines(d['queries'], d['feeds'])
+        existing = [r[0] for r in self.db.execute('SELECT title FROM ideas ORDER BY id DESC')]
+        web = self.web_enabled()
+        if not items and not web:
+            raise ModelError('No headlines could be collected and web search is unavailable')
+        answer = self.ask(task, research.discovery_prompt(
+            self.config, sources.digest(items), existing, web), use_web=True,
+            timeout=self.runtime['discovery_timeout_seconds'])
+        found = research.parse_discovery(answer.text)
+        added = []
+        with self.db:
+            for item in found[: self.runtime['max_ideas_per_discovery']]:
+                idea_id = upsert_idea(self.db, item)
+                if idea_id:
+                    added.append(idea_id)
+            self.select_next()
+        return {'found': len(found), 'added': len(added), 'headlines': len(items),
+                'web_search': answer.used_web}
+
+    def research_step(self, task):
+        idea = get_idea(self.db, task['idea_id'])
+        if not idea or idea['status'] != 'researching':
+            return {'skipped': 'idea is no longer being researched'}
+        step = task['payload']['step']
+        prior = [n for n in notes_for(self.db, idea['id']) if n['step'] != step]
+        web = self.web_enabled()
+        items = [] if web else self.headlines([f'{idea["title"]} {research.STEPS[research.STEP_KEYS.index(step)][1]}', idea['title']])
+        answer = self.ask(task, research.step_prompt(
+            self.config, idea, step, prior, sources.digest(items, 25), web), use_web=True)
+        cited = clean_sources(answer.citations + research.sources_from_text(answer.text)
+                              + [{'url': i['url'], 'title': i['title']} for i in items[:10]])
+        with self.db:
+            self.db.execute(
+                """INSERT OR REPLACE INTO notes(idea_id,step,body,sources,mode,created_at)
+                VALUES(?,?,?,?,?,?)""",
+                (idea['id'], step, answer.text, json.dumps(cited),
+                 'web search' if answer.used_web else 'news feeds', now()),
+            )
+            event(self.db, 'note', f'Research notes saved ({step}): {idea["title"]}', idea['id'], task['id'])
+            self.enqueue_step(idea['id'], idea['title'], research.STEP_KEYS.index(step) + 1)
+        return {'step': step, 'sources': len(cited), 'web_search': answer.used_web}
+
+    def summarize(self, task):
+        idea = get_idea(self.db, task['idea_id'])
+        if not idea or idea['status'] != 'researching':
+            return {'skipped': 'idea is no longer being researched'}
+        notes = notes_for(self.db, idea['id'])
+        missing = set(research.STEP_KEYS) - research.OPTIONAL_STEPS - {n['step'] for n in notes}
+        if missing:
+            raise Blocked('Research notes missing for: ' + ', '.join(sorted(missing)))
+        figures_note = next((n for n in notes if n['step'] == 'figures'), None)
+        figures = research.parse_figures(figures_note['body']) if figures_note else {}
+        extra, data = research.summary_prompt(idea, notes, figures)
+        answer = self.ask(task, data, use_web=False, extra_instructions=extra)
+        all_sources = [s for n in notes for s in n['sources']]
+        report = research.parse_summary(answer.text, all_sources, self.config['profile'], idea,
+                                        figures)
+        self.reports_dir.mkdir(parents=True, exist_ok=True)
+        path = self.reports_dir / f'{idea["id"]:04d}-{idea["slug"]}.md'
+        path.write_text(research.report_markdown(idea, report, notes))
+        with self.db:
+            self.db.execute(
+                """UPDATE ideas SET report=?,report_path=?,status='complete',completed_at=?,
+                updated_at=?,completed_version=? WHERE id=?""",
+                (json.dumps(report), str(path), now(), now(), __version__, idea['id']),
+            )
+            event(self.db, 'complete',
+                  f'Executive summary ready: {idea["title"]} — verdict {report["verdict"].upper()}',
+                  idea['id'], task['id'])
+            self.select_next()
+        notify = self.config.get('notify', {})
+        ok, message = False, 'per-idea messages off'
+        if notify.get('per_idea', True) and report['verdict'] not in notify.get('per_idea_verdicts', ['pursue', 'pilot']):
+            message = f'not sent ({report["verdict"]} verdicts go only into the daily digest)'
+        elif notify.get('per_idea', True):
+            ok, message = self.notifier(idea_message(idea, report, __version__, self.dashboard_url()))
+        with self.db:
+            event(self.db, 'notify', 'Telegram: ' + message, idea['id'], task['id'])
+        return {'verdict': report['verdict'], 'report': str(path), 'telegram': ok}
+
+    EXECUTORS = {'discover': discover, 'research': research_step, 'summarize': summarize}
+
+    # ---- loop -------------------------------------------------------------------
+    def run_task(self, task):
+        db, runtime = self.db, self.runtime
+        executor = self.EXECUTORS.get(task['kind'])
+        try:
+            if executor is None:
+                raise Blocked(f'Unknown task kind {task["kind"]}')
+            result = executor(self, task)
+            with db:
+                finish(db, task['id'], 'complete', result)
+                event(db, 'finished', task['title'], task['idea_id'], task['id'])
+        except Deferred as exc:
+            with db:
+                db.execute('UPDATE tasks SET attempts=MAX(0,attempts-1) WHERE id=?', (task['id'],))
+                finish(db, task['id'], 'ready', error=str(exc), available_at=exc.until)
+                event(db, 'deferred', str(exc), task['idea_id'], task['id'])
+        except (Blocked, ModelBlocked) as exc:
+            with db:
+                finish(db, task['id'], 'blocked', error=str(exc))
+                event(db, 'blocked', f'{task["title"]}: {exc}', task['idea_id'], task['id'])
+        except (ModelError, ValueError, OSError) as exc:
+            final = task['attempts'] >= runtime['max_attempts']
+            delay = 60 * 2 ** task['attempts']
+            with db:
+                finish(db, task['id'], 'failed' if final else 'ready', error=str(exc)[:500],
+                       available_at=None if final else now() + delay)
+                event(db, 'failed' if final else 'retry',
+                      f'{task["title"]}: {exc}' + ('' if final else f' (retry in {delay // 60} min)'),
+                      task['idea_id'], task['id'])
+
+    def tick(self, max_tasks=3):
+        self.schedule()
+        done = 0
+        while done < max_tasks:
+            task = claim(self.db, self.runtime['lease_seconds'], self.runtime['max_attempts'])
+            if not task:
+                break
+            self.run_task(task)
+            done += 1
+            with self.db:
+                self.select_next()
+        return done
+
+
+def run_forever(worker, once=False):
+    with worker.db:
+        event(worker.db, 'worker', f'Worker started on agent v{__version__}')
+    stop = {'flag': False}
+
+    def handle(*_):
+        stop['flag'] = True
+
+    signal.signal(signal.SIGTERM, handle)
+    signal.signal(signal.SIGINT, handle)
+    while True:
+        done = worker.tick()
+        print(f'[{datetime.now().isoformat(timespec="seconds")}] tick: {done} task(s)', flush=True)
+        if once:
+            return
+        deadline = time.time() + worker.runtime['interval_seconds']
+        while time.time() < deadline and not stop['flag']:
+            if get_control(worker.db, 'wake') == 'true':
+                with worker.db:
+                    set_control(worker.db, 'wake', 'false')
+                break
+            time.sleep(2)
+        if stop['flag']:
+            return

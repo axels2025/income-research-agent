@@ -1,0 +1,304 @@
+"""Protected tests for the self-improvement supervisor (no Codex calls or network)."""
+
+import sqlite3
+import unittest
+
+from selfimprove import loop
+
+
+class TestLoop(unittest.TestCase):
+    def test_porcelain_paths_keep_first_character(self):
+        raw = ' M README.md\0 M config/agent.toml\0?? tests/new.py\0R  docs/b.md\0docs/a.md\0'
+        self.assertEqual(loop.parse_porcelain_z(raw),
+                         ['README.md', 'config/agent.toml', 'tests/new.py', 'docs/b.md', 'docs/a.md'])
+
+    def test_prompts_render(self):
+        values = dict(cycle_id=1, version='0.1.0', cycle_dir='/tmp/c', next_version='0.2.0',
+                      mode=loop.REPAIR_MODE.format(trigger='cycle:3', cycle_dir='/tmp/c'))
+        for name in ('plan', 'critique'):
+            self.assertIn('health.md', loop.render(name, **values))
+        self.assertIn('DIAGNOSIS:', loop.render('plan', **values))
+        self.assertIn('boom', loop.render('fix', worktree='/tmp/w', error='boom', **values))
+        text = loop.render('implement', worktree='/tmp/w', verdict='REVISE', **values)
+        self.assertIn('"headline"', text)
+        self.assertIn('0.2.0', text)
+        self.assertIn('DECISION: KEEP', loop.render('review', version='0.2.0', base_version='0.1.0',
+                                                    headline='h', cycle_dir='/tmp/c'))
+
+    def test_path_rules(self):
+        for ok in ('src/income_agent/research.py', 'tests/test_x.py', 'docs/a.md', 'config/agent.toml',
+                   'README.md', 'src/income_agent/static/app.js'):
+            self.assertTrue(loop.path_allowed(ok), ok)
+        for bad in ('selfimprove/guard.py', 'scripts/with-keychain.sh', 'agent', 'improver', 'AGENTS.md',
+                    '.gitignore', 'Makefile', 'pyproject.toml', 'data/agent.sqlite3'):
+            self.assertFalse(loop.path_allowed(bad), bad)
+
+    def test_next_version_skips_used_numbers(self):
+        db = sqlite3.connect(':memory:')
+        db.executescript(loop.IMPROVEMENTS_SCHEMA)
+        db.execute("INSERT INTO improvements(version,status,started_at,updated_at) VALUES('0.7.0','rolled_back',0,0)")
+        saved = (loop.current_version, loop.git)
+        loop.current_version = lambda *a: '0.6.0'  # independent of the installed version
+        loop.git = lambda *a, **k: ''
+        try:
+            self.assertEqual(loop.next_version(db), '0.8.0')
+        finally:
+            loop.current_version, loop.git = saved
+
+    def test_backend_check_reads_only_the_runtime_table(self):
+        live = (loop.ROOT / 'config' / 'agent.toml').read_text()
+        self.assertTrue(loop.backend_is_codex(live))
+        self.assertFalse(loop.backend_is_codex(live.replace('backend = "codex"', 'backend = "none"')))
+        self.assertFalse(loop.backend_is_codex('[runtime]\nweb_search = true\n[other]\nbackend = "codex"\n'))
+        self.assertFalse(loop.backend_is_codex('[other]\nbackend = "codex"\n'))
+        self.assertTrue(loop.backend_is_codex('[runtime]\nx = [1, 2]\nbackend = "codex"  # note\n'))
+
+    def test_schema_matches_agent(self):
+        from income_agent.state import IMPROVEMENTS_SCHEMA
+        self.assertEqual(' '.join(IMPROVEMENTS_SCHEMA.split()), ' '.join(loop.IMPROVEMENTS_SCHEMA.split()))
+
+
+class TestModelRouting(unittest.TestCase):
+    def setUp(self):
+        self.calls = []
+        self.saved = (loop.run_codex, loop.run_claude, loop.shutil.which, dict(loop.FALLBACK))
+        loop.shutil.which = lambda name: f'/bin/{name}'
+        loop.run_codex = lambda role, *a, **k: self.calls.append(('codex', role)) or 'codex text'
+        loop.run_claude = lambda role, *a, **k: self.calls.append(('claude', role)) or 'claude text'
+        loop.FALLBACK['claude_blocked_until'] = 0.0
+
+    def tearDown(self):
+        loop.run_codex, loop.run_claude, loop.shutil.which, saved = self.saved
+        loop.FALLBACK.update(saved)
+
+    def test_codex_builds_and_claude_judges(self):
+        for role in ('plan', 'implement', 'fix'):
+            self.assertEqual(loop.run_agent(role, 'p', '/tmp', [], None), 'codex text')
+        for role in ('critique', 'review', 'judge'):
+            self.assertEqual(loop.run_agent(role, 'p', '/tmp', [], None), 'claude text')
+        self.assertEqual([c[0] for c in self.calls], ['codex'] * 3 + ['claude'] * 3)
+
+    def test_claude_limit_falls_back_to_codex_and_is_flagged(self):
+        def limited(*a, **k):
+            raise RuntimeError("You've hit your usage limit · resets 3pm")
+        loop.run_claude = limited
+        text = loop.run_agent('review', 'p', '/tmp', [], None)
+        self.assertIn(loop.SAME_FAMILY_NOTE, text)
+        self.assertGreater(loop.FALLBACK['claude_blocked_until'], loop.time.time())
+
+    def test_missing_codex_fails_closed(self):
+        loop.shutil.which = lambda name: None
+        with self.assertRaises(RuntimeError):
+            loop.run_agent('plan', 'p', '/tmp', [], None)
+        self.assertEqual(self.calls, [])
+
+
+class TestQualityGate(unittest.TestCase):
+    """bench_gate with the benchmark runner and judge replaced (no model calls)."""
+
+    def setUp(self):
+        import tempfile
+        from pathlib import Path
+        from income_agent.state import open_db
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.db = open_db(self.dir / 'a.sqlite3')
+        self.db.row_factory = sqlite3.Row
+        self.saved = (loop.run_bench, loop.golden_ids, loop.DATA, loop.record_event)
+        loop.DATA = self.dir
+        (self.dir / 'eval').mkdir()
+        loop.golden_ids = lambda: [1, 2]
+        loop.record_event = lambda *a, **k: None
+        self.sup = loop.Supervisor.__new__(loop.Supervisor)
+        self.sup.judge = lambda *a: 'Judge (Claude, random order): candidate better 1, live better 0, tie 1'
+        self.runs = []
+
+    def tearDown(self):
+        loop.run_bench, loop.golden_ids, loop.DATA, loop.record_event = self.saved
+        self.db.close()
+        self.tmp.cleanup()
+
+    def bench(self, live, candidate):
+        def fake(tree, ids, out):
+            self.runs.append(str(tree))
+            source = live if str(tree) == str(loop.ROOT) else candidate
+            return {i: source[i] for i in ids}
+        loop.run_bench = fake
+
+    def scored(self, composite):
+        return {i: {'composite': composite} for i in (1, 2)}
+
+    def gate(self, paths=('src/income_agent/research.py',)):
+        return self.sup.bench_gate(self.db, 7, self.dir / 'wt', list(paths), self.dir, '0.7.0')
+
+    def test_supervisor_only_change_skips_the_benchmark(self):
+        self.bench({}, {})
+        self.assertIn('Skipped', self.gate(paths=['selfimprove/loop.py']))
+        self.assertEqual(self.runs, [])
+
+    def test_regression_is_rerun_then_rejected_and_baseline_is_cached(self):
+        good, bad = {'verdict': 'pilot'}, {'verdict': 'avoid'}
+        self.bench({1: good, 2: good}, {1: bad, 2: bad})
+        scores = {'pilot': 80.0, 'avoid': 60.0}
+        self.sup.score_reports = lambda db, reports, *a, **k: {i: {'composite': scores[r['verdict']]} for i, r in reports.items()}
+        with self.assertRaises(loop.BenchRegression):
+            self.gate()
+        self.assertEqual(self.runs.count(str(loop.ROOT)), 1)   # baseline built once...
+        self.assertEqual(len(self.runs), 3)                     # ...candidate run twice
+        self.runs.clear()
+        with self.assertRaises(loop.BenchRegression):
+            self.gate()
+        self.assertNotIn(str(loop.ROOT), self.runs)             # cached baseline reused
+
+    def test_pass_and_suspicious_jump_are_reported(self):
+        live, cand = {'verdict': 'avoid'}, {'verdict': 'pilot'}
+        self.bench({1: live, 2: live}, {1: cand, 2: cand})
+        scores = {'avoid': 60.0, 'pilot': 80.0}
+        self.sup.score_reports = lambda db, reports, *a, **k: {i: {'composite': scores[r['verdict']]} for i, r in reports.items()}
+        summary = self.gate()
+        self.assertIn('60.0 → 80.0', summary)
+        self.assertIn('SUSPICIOUS JUMP', summary)
+        self.assertIn('candidate better 1', (self.dir / 'bench.md').read_text())
+
+
+class TestLessonsAndDigest(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        from income_agent.state import open_db
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = open_db(f'{self.tmp.name}/a.sqlite3')
+        self.db.row_factory = sqlite3.Row
+        loop.migrate_improvements(self.db)
+
+    def tearDown(self):
+        self.db.close()
+        self.tmp.cleanup()
+
+    def add(self, status, headline, error='', review='', version=''):
+        t = loop.time.time()
+        self.db.execute("""INSERT INTO improvements(status,headline,error,review,version,started_at,updated_at)
+                        VALUES(?,?,?,?,?,?,?)""", (status, headline, error, review, version, t, t))
+        self.db.commit()
+
+    def test_lessons_list_rejected_and_rolled_back_but_not_transient(self):
+        self.add('rolled_back', 'Faster figures', review='Reports lost sources.\nDECISION: ROLLBACK')
+        self.add('rejected', 'Bigger prompt', error='Quality check: 80 → 60')
+        self.add('failed', 'Usage', error='Codex research call timed out')
+        self.add('kept', 'Good one', version='0.8.0')
+        text = loop.history_markdown(self.db)
+        self.assertIn('Lessons learned', text)
+        self.assertIn('Faster figures', text)
+        self.assertIn('Bigger prompt', text)
+        lessons = text.split('## Cycle')[0]
+        self.assertNotIn('Usage', lessons)
+
+    def test_weekly_digest_once_on_monday_morning(self):
+        from datetime import datetime
+        self.add('kept', 'Good one', version='0.8.0')
+        sent = []
+        saved, loop.telegram = loop.telegram, sent.append
+        try:
+            sup = loop.Supervisor.__new__(loop.Supervisor)
+            self.assertIsNone(sup.maybe_weekly_digest(self.db, datetime(2026, 12, 21, 7, 0)))   # Monday, too early
+            self.assertIn('v0.8.0 kept', sup.maybe_weekly_digest(self.db, datetime(2026, 12, 21, 9, 0)))
+            self.assertIsNone(sup.maybe_weekly_digest(self.db, datetime(2026, 12, 21, 15, 0)))  # once a week
+            self.assertIsNone(sup.maybe_weekly_digest(self.db, datetime(2026, 12, 22, 9, 0)))   # Tuesday
+            self.assertEqual(len(sent), 1)
+        finally:
+            loop.telegram = saved
+
+
+class TestHealth(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        from income_agent.state import open_db
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = open_db(f'{self.tmp.name}/a.sqlite3')
+        self.db.row_factory = sqlite3.Row
+        loop.migrate_improvements(self.db)
+        self.sent = []
+        self._telegram, loop.telegram = loop.telegram, self.sent.append
+        self.sup = loop.Supervisor.__new__(loop.Supervisor)
+        self.sup.children = loop.Children()
+
+    def tearDown(self):
+        loop.telegram = self._telegram
+        self.db.close()
+        self.tmp.cleanup()
+
+    def add_cycle(self, status, kind='improve', error='', started=0):
+        self.db.execute("""INSERT INTO improvements(status,kind,error,started_at,updated_at)
+                        VALUES(?,?,?,?,?)""", (status, kind, error, started, started))
+        self.db.commit()
+
+    def test_healthy_run_has_no_problems(self):
+        self.add_cycle('kept')
+        problems, text = loop.health_report(self.db)
+        self.assertEqual(problems, [])
+        self.assertIn('No problems found', text)
+        self.assertIsNone(self.sup.repair_job(self.db))
+
+    def test_failed_cycle_and_failed_task_are_reported(self):
+        self.add_cycle('failed', error='Change outside allowed paths: x')
+        t = loop.time.time()
+        self.db.execute("""INSERT INTO tasks(kind,title,dedupe_key,payload,status,attempts,error,created_at,updated_at)
+                        VALUES('research','Risks','k','{}','blocked',1,'content filter',?,?)""", (t, t))
+        self.db.commit()
+        sigs = [sig for sig, _ in loop.health_report(self.db)[0]]
+        self.assertEqual(sigs[0], 'cycle:1')
+        self.assertTrue(sigs[1].startswith('task:'))
+
+    def test_failed_cycle_triggers_one_repair(self):
+        self.add_cycle('failed', error='make test failed')
+        job = self.sup.repair_job(self.db)
+        self.assertEqual(job[3:5], ('repair', 'cycle:1'))
+        self.db.execute("INSERT INTO improvements(status,kind,trigger,started_at,updated_at) "
+                        "VALUES('resolved','repair','cycle:1',0,0)")
+        self.db.commit()
+        self.assertIsNone(self.sup.repair_job(self.db))  # same problem is repaired only once
+
+    def test_failed_repair_escalates_instead_of_looping(self):
+        self.add_cycle('failed', kind='repair', error='still broken')
+        self.assertIsNone(self.sup.repair_job(self.db))
+        row = self.db.execute("SELECT * FROM improvements ORDER BY id DESC LIMIT 1").fetchone()
+        self.assertEqual((row['status'], row['trigger']), ('needs_attention', 'cycle:1'))
+        self.assertEqual(len(self.sent), 1)
+        self.assertIsNone(self.sup.repair_job(self.db))
+        self.assertEqual(len(self.sent), 1)  # escalated once
+
+    def test_escalation_notes_do_not_use_up_daily_cycles(self):
+        t = loop.time.time() - 1
+        for status in ('needs_attention', 'resolved'):
+            for _ in range(loop.SETTINGS['max_cycles_per_day']):
+                self.db.execute("""INSERT INTO improvements(status,kind,trigger,base_version,started_at,updated_at)
+                                VALUES(?,'repair','cycle:9','',?,?)""", (status, t, t))
+        self.db.commit()
+        self.assertTrue(self.sup.capacity(self.db, 0))
+        for _ in range(loop.SETTINGS['max_cycles_per_day']):
+            self.db.execute("""INSERT INTO improvements(status,kind,base_version,started_at,updated_at)
+                            VALUES('failed','improve','0.6.0',?,?)""", (t, t))
+        self.db.commit()
+        self.assertFalse(self.sup.capacity(self.db, 0))
+
+    def test_smoke_test_ignores_shutdown(self):
+        class Dead:
+            def poll(self):
+                return 0
+        self.sup.children.procs = {'worker': Dead()}
+        self.sup.stop = True
+        loop.time.sleep, saved = (lambda s: None), loop.time.sleep
+        try:
+            self.assertIsNone(self.sup.smoke_test(self.db, 0))
+            self.sup.stop = False
+            self.assertIn('worker exited', self.sup.smoke_test(self.db, 0))
+        finally:
+            loop.time.sleep = saved
+
+    def test_transient_errors(self):
+        self.assertTrue(loop.TRANSIENT.search("plan agent failed: You've hit your 5-hour limit · resets 12:20pm"))
+        self.assertTrue(loop.TRANSIENT.search('implement agent timed out after 60 min'))
+        self.assertFalse(loop.TRANSIENT.search('Change outside allowed paths: README.md'))
+
+
+if __name__ == '__main__':
+    unittest.main()

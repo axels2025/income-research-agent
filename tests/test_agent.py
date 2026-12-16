@@ -1,0 +1,832 @@
+"""Offline tests: fake model and fake feeds; no network, no credentials."""
+
+import time
+import errno
+import io
+import json
+import os
+from pathlib import Path
+import signal
+import tempfile
+import threading
+import unittest
+from unittest import mock
+from http.server import ThreadingHTTPServer
+from urllib import request
+from urllib.error import HTTPError, URLError
+
+from income_agent import dashboard, llm, research, sources
+from income_agent.llm import Answer, ModelBlocked, WebSearchUnavailable
+from income_agent.runtime import Worker
+from income_agent.settings import load_settings
+from income_agent.state import (calls_today, claim, enqueue, get_idea, notes_for, open_db,
+                                set_idea_status, upsert_idea)
+
+ROOT = Path(__file__).resolve().parents[1]
+CONFIG = ROOT / 'config' / 'agent.toml'
+
+RSS = b"""<?xml version="1.0"?><rss><channel>
+<item><title>Selling puts for income: what the data says</title><link>https://example.com/puts</link>
+<description>&lt;b&gt;Put writing&lt;/b&gt; index beat</description><pubDate>Mon, 01 Dec 2026</pubDate></item>
+<item><title>Monthly ETF yields climb</title><link>https://example.com/etf</link></item>
+</channel></rss>"""
+
+DISCOVERY = {'ideas': [
+    {'title': 'Cash-secured puts on index ETFs', 'category': 'options', 'frequency': 'monthly',
+     'estimated_yield': '1% per month (claimed)', 'risk': 'medium', 'summary': 'Sell puts.',
+     'score': 8, 'sources': ['https://example.com/puts']},
+    {'title': 'Monthly distribution bond ETF ladder', 'category': 'fixed income', 'frequency': 'monthly',
+     'risk': 'low', 'summary': 'Bonds.', 'score': 6},
+]}
+
+SUMMARY = {
+    'title': 'x', 'one_liner': 'Sell puts on ETFs for premium.', 'verdict': 'pilot',
+    'verdict_reason': 'Works, but tail risk.', 'income': {'frequency': 'monthly', 'expected_range': '0.5-1%'},
+    'risk_rating': 4, 'risk_summary': 'Equity-like drawdowns.', 'worst_case': '-30% in 2008.',
+    'how_it_works': ['Sell 30-45 DTE puts'], 'key_risks': ['Crash'], 'getting_started': ['Paper trade'],
+    'confidence': 'medium', 'sources': [{'title': 'CBOE', 'url': 'https://cboe.com/put'}],
+}
+
+
+SUMMARY_WITH_METRICS = dict(SUMMARY, metrics_inputs={
+    'gross_cash_yield_pct': 14.4, 'round_trip_cost_pct': 0.2, 'payoff_type': 'short_option',
+    'cash_benchmark': {'name': 'Ongoing savings', 'rate_pct': 5.5, 'url': 'https://bank.example/rates'},
+    'stress_scenarios': [{'name': '2008', 'capital_change_pct': -35, 'income_change_pct': 0}]})
+
+
+# Shaped like the UYLD run (idea 7): the summary dropped T12M income and the benchmark.
+FIGURES = {
+    'price': {'value': 10.57, 'source': 'https://www.asx.com.au/markets/etp/UYLD', 'as_of': '2026-12-11'},
+    'income_per_unit_trailing_12m': {'value': '1.08266', 'source': 'https://www.globalxetfs.com.au/uyld',
+                                     'as_of': '2026-12-11', 'count': 12,
+                                     'note': '2026-12-01 0.0812; 2026-11-03 0.0805; ...'},
+    'payments_per_year': {'value': 12, 'source': 'https://www.globalxetfs.com.au/uyld', 'as_of': '2026-12-11'},
+    'round_trip_cost_pct': {'value': 0.35, 'source': 'https://broker.example.com/fees', 'as_of': '2026-12-11'},
+    'policy_rate_pct': {'value': 4.85, 'source': 'https://www.rba.gov.au/media-releases/2026/mr-26-19.html',
+                        'as_of': '2026-12-08'},
+    'cash_benchmark': {'name': 'Ongoing saver', 'rate_pct': 4.5, 'url': 'https://bank.example.com/saver',
+                       'as_of': '2026-12-12', 'conditions': 'ongoing, unconditional'},
+    'track_record': {'name': 'Cboe BXM', 'url': 'https://www.cboe.com/bxm', 'as_of': '2026-11-30',
+                     'kind': 'live', 'currency': 'USD', 'start': '2007-01', 'end': '2026-10',
+                     'annualised_total_return_pct': 6.1, 'max_drawdown_pct': -35.8,
+                     'annualised_volatility_pct': 10.4, 'same_period_cash_return_pct': 1.6},
+    'discrepancies': [{'field': 'gross yield', 'values': '10.0% vs 13.1%', 'sources': 'aggregators'}],
+}
+FIGURES_NOTE = ('## Data sheet\n- Verified.\n```json\n' + json.dumps(FIGURES)
+                + '\n```\n## Sources\n- https://www.globalxetfs.com.au/uyld')
+SUMMARY_NO_FIGURES = dict(SUMMARY, verdict='avoid', metrics_inputs={
+    'price': 10.57, 'income_per_unit_trailing_12m': None, 'round_trip_cost_pct': 0.35,
+    'cash_benchmark': {'name': 'Illustrative savings', 'rate_pct': None, 'url': ''}})
+
+
+class FakeBackend:
+    def __init__(self, fail_web=False, summary=None, fail_figures=0, figures_note=FIGURES_NOTE):
+        self.calls = []
+        self.figures_note = figures_note
+        self.fail_web = fail_web
+        self.fail_figures = fail_figures
+        self.summary = SUMMARY_WITH_METRICS if summary is None else summary
+
+    def complete(self, instructions, prompt, use_web=False, timeout=None):
+        self.calls.append((prompt, use_web))
+        self.timeouts = getattr(self, 'timeouts', []) + [timeout]
+        if self.fail_web and use_web:
+            raise WebSearchUnavailable('Codex web search is unavailable')
+        if 'Research stage: Key figures check' in prompt:
+            if self.fail_figures:
+                self.fail_figures -= 1
+                raise llm.ModelError('HTTP 500 from model')
+            return Answer(self.figures_note, [], use_web)
+        if 'Reply with only a JSON object:\n{"ideas"' in prompt:
+            return Answer('```json\n' + json.dumps(DISCOVERY) + '\n```', [], use_web)
+        if instructions.endswith('}') or '<research_notes>' in prompt:
+            return Answer(json.dumps(self.summary))
+        return Answer('## Findings\n- Point with https://example.org/data.\n## Sources\n- https://example.org/data',
+                      [{'url': 'https://cite.example/a', 'title': 'Cited'}], use_web)
+
+
+def fake_fetch(url):
+    return RSS
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.config = load_settings(CONFIG)
+        self.config['notify']['daily_digest'] = False  # tested explicitly in TestNotify
+        self.config['discovery']['baseline_ideas'] = []  # tested explicitly in TestBaseline
+        self.db = open_db(self.dir / 'agent.sqlite3')
+
+    def tearDown(self):
+        self.db.close()
+        self.tmp.cleanup()
+
+    def worker(self, backend=None):
+        self.sent = []
+        return Worker(self.db, self.config, self.dir / 'reports', backend or FakeBackend(), fake_fetch,
+                      lambda text: (self.sent.append(text), (True, 'sent'))[1])
+
+
+class TestNotify(Base):
+    def test_daily_digest_once_per_day_after_the_hour(self):
+        from datetime import datetime
+        w = self.worker()
+        w.tick(max_tasks=20)  # discover + research one idea to completion (digest still off)
+        self.config['notify'].update(daily_digest=True, daily_digest_hour=8)
+        self.sent.clear()
+        self.assertIsNone(w.maybe_send_digest(datetime(2026, 12, 15, 7, 59)))
+        self.assertTrue(w.maybe_send_digest(datetime.now().replace(hour=8, minute=5)))
+        self.assertIsNone(w.maybe_send_digest(datetime.now().replace(hour=20)))
+        self.assertEqual(len(self.sent), 1)
+        digest = self.sent[0]
+        self.assertIn('Income Desk daily digest', digest)
+        self.assertIn('Researched (', digest)
+        self.assertIn('PILOT', digest)
+        self.assertIn('#idea-', digest)
+
+    def test_quiet_day_digest_still_reads_well(self):
+        from income_agent.notify import digest_message
+        text = digest_message(self.db, '9.9.9', 'http://x/', 1797300000)
+        self.assertIn('No idea finished research', text)
+        self.assertIn('Agent v9.9.9', text)
+
+    def test_per_idea_messages_can_be_turned_off(self):
+        self.config['notify']['per_idea'] = False
+        w = self.worker()
+        w.tick(max_tasks=20)
+        self.assertFalse(any('Verdict:' in m for m in self.sent))
+
+    def test_notify_settings_are_validated(self):
+        import tomllib
+        bad = CONFIG.read_text() if hasattr(CONFIG, 'read_text') else open(CONFIG).read()
+        path = self.dir / 'bad.toml'
+        path.write_text(bad.replace('daily_digest_hour = 8', 'daily_digest_hour = 25'))
+        with self.assertRaises(ValueError):
+            load_settings(path)
+
+
+class TestVerdictFilterAndBaseline(Base):
+    def test_avoid_verdict_is_not_sent_per_idea_but_counted_in_digest(self):
+        from income_agent.notify import digest_message
+        import json as _json
+        backend = FakeBackend()
+        backend.summary = dict(SUMMARY_WITH_METRICS, verdict='avoid')
+        w = self.worker(backend)
+        w.tick(max_tasks=20)
+        self.assertFalse(any('Verdict:' in m for m in self.sent))
+        note = self.db.execute("SELECT message FROM events WHERE kind='notify' ORDER BY id DESC").fetchone()[0]
+        self.assertIn('not sent (avoid', note)
+        text = digest_message(self.db, '1', 'http://x/', time.time())
+        self.assertIn('2 rated AVOID', text)
+        self.assertNotIn('AVOID, risk', text)
+
+    def test_pilot_verdict_is_sent(self):
+        w = self.worker()
+        w.tick(max_tasks=20)
+        self.assertTrue(any('Verdict: PILOT' in m for m in self.sent))
+
+    def test_verdict_list_is_validated(self):
+        path = self.dir / 'bad.toml'
+        path.write_text(CONFIG.read_text().replace('per_idea_verdicts = ["pursue", "pilot"]',
+                                                   'per_idea_verdicts = ["great"]'))
+        with self.assertRaises(ValueError):
+            load_settings(path)
+
+    def test_baseline_is_added_once_researched_first_and_listed_first(self):
+        from income_agent.dashboard import snapshot
+        self.config['discovery']['baseline_ideas'] = ['Term deposit baseline']
+        w = self.worker()
+        w.tick(max_tasks=1)  # discovery runs; the baseline is selected ahead of discovered ideas
+        w.schedule()
+        rows = self.db.execute("SELECT title,origin,status FROM ideas WHERE origin='baseline'").fetchall()
+        self.assertEqual([(r[0], r[2]) for r in rows], [('Term deposit baseline', 'researching')])
+        for _ in range(3):
+            w.tick(max_tasks=20)
+        ideas = snapshot(self.db, self.config)['ideas']
+        done = [i for i in ideas if i['status'] == 'complete']
+        self.assertEqual(done[0]['title'], 'Term deposit baseline')
+        extra, _ = research.summary_prompt({'title': 'x', 'origin': 'baseline'}, [])
+        self.assertIn('LOW-RISK BASELINE', extra)
+        extra, _ = research.summary_prompt({'title': 'x', 'origin': 'discovered'}, [])
+        self.assertNotIn('LOW-RISK BASELINE', extra)
+
+
+class TestQualityOnDashboard(Base):
+    def test_quality_check_shows_live_and_candidate_means(self):
+        from income_agent.dashboard import quality_for
+        self.assertIsNone(quality_for(self.db, 1, '0.7.0'))  # no quality table yet
+        self.db.execute("""CREATE TABLE quality_scores (id INTEGER PRIMARY KEY, idea_id INTEGER,
+            version TEXT, source TEXT, improvement_id INTEGER, run_tag TEXT, composite REAL,
+            scores TEXT, at REAL)""")
+        rows = [(1, '0.7.0', 'bench', None, 'baseline', 80.0), (2, '0.7.0', 'bench', None, 'baseline', 70.0),
+                (1, 'cycle-9', 'bench', 9, 'candidate', 84.0), (2, 'cycle-9', 'bench', 9, 'candidate', 76.0)]
+        self.db.executemany("""INSERT INTO quality_scores(idea_id,version,source,improvement_id,run_tag,
+            composite,scores,at) VALUES(?,?,?,?,?,?,'{}',0)""", rows)
+        self.assertEqual(quality_for(self.db, 9, '0.7.0'), {'candidate': 80.0, 'live': 75.0, 'ideas': 2})
+
+
+class TestDiscoveryRequests(Base):
+    def test_repeat_clicks_queue_one_run_and_status_reports_it(self):
+        from income_agent.dashboard import control, discovery_status
+        w = self.worker()
+        w.tick(max_tasks=1)  # scheduled discovery runs
+        self.assertEqual(discovery_status(self.db, self.config['runtime'])['state'], 'idle')
+        control(self.db, {'action': 'discover'})
+        self.assertEqual(discovery_status(self.db, self.config['runtime'])['state'], 'requested')
+        w.schedule()
+        control(self.db, {'action': 'discover'})
+        w.schedule()
+        pending = self.db.execute("""SELECT count(*) FROM tasks WHERE kind='discover'
+                                  AND status='ready'""").fetchone()[0]
+        self.assertEqual(pending, 1)
+        status = discovery_status(self.db, self.config['runtime'])
+        self.assertIsNotNone(status['last_at'])
+        self.assertEqual(status['per_day'], 3.0)
+
+    def test_discovery_gets_longer_model_timeout_than_research(self):
+        backend = FakeBackend()
+        w = self.worker(backend)
+        w.tick(max_tasks=2)  # discovery, then the first research stage
+        rt = self.config['runtime']
+        self.assertEqual(backend.timeouts[0], rt['discovery_timeout_seconds'])
+        self.assertIsNone(backend.timeouts[1])  # research stages use the backend default
+        self.assertGreater(rt['lease_seconds'], rt['discovery_timeout_seconds'])
+
+
+class TestPipeline(Base):
+    def test_full_pipeline_discovers_researches_one_idea_and_summarises(self):
+        backend = FakeBackend()
+        w = self.worker(backend)
+        for _ in range(5):
+            w.tick(max_tasks=10)
+        ideas = {r['title']: dict(r) for r in self.db.execute('SELECT * FROM ideas')}
+        self.assertEqual(len(ideas), 2)
+        first = ideas['Cash-secured puts on index ETFs']
+        self.assertEqual(first['status'], 'complete')
+        idea = get_idea(self.db, first['id'])
+        self.assertEqual(idea['report']['verdict'], 'pilot')
+        self.assertEqual(len(notes_for(self.db, first['id'])), len(research.STEPS))
+        self.assertTrue(Path(first['report_path']).read_text().startswith('# Cash-secured puts'))
+        urls = {s['url'] for s in idea['report']['sources']}
+        self.assertIn('https://cite.example/a', urls)
+        from income_agent import __version__
+        self.assertEqual((first['started_version'], first['completed_version']), (__version__, __version__))
+        self.assertTrue(any('Verdict: PILOT' in m and '#idea-' in m for m in self.sent))
+        # The second idea is picked up only after the first finished: one at a time.
+        self.assertIn(ideas['Monthly distribution bond ETF ladder']['status'], {'researching', 'complete'})
+        self.assertLessEqual(self.db.execute("SELECT count(*) FROM ideas WHERE status='researching'").fetchone()[0], 1)
+
+    def test_metrics_cost_no_extra_model_calls(self):
+        # Exactly 7 model calls per idea (6 stages incl. key figures + summary), with and
+        # without metrics_inputs. A figures note without JSON leaves the summary as before.
+        for n, summary in enumerate((SUMMARY, SUMMARY_WITH_METRICS)):
+            self.db.close()
+            self.db = open_db(self.dir / f'agent-{n}.sqlite3')
+            backend = FakeBackend(summary=summary, figures_note='## Data sheet\nNothing verified.')
+            w = self.worker(backend)
+            for _ in range(5):
+                w.tick(max_tasks=10)
+            title = 'Cash-secured puts on index ETFs'
+            idea_calls = [p for p, _ in backend.calls if f'Idea: {title}\n' in p]
+            self.assertEqual(len(idea_calls), 7)
+            row = self.db.execute('SELECT id FROM ideas WHERE title=?', (title,)).fetchone()
+            report = get_idea(self.db, row[0])['report']
+            self.assertIn('metrics', report)
+            if summary is SUMMARY_WITH_METRICS:
+                self.assertAlmostEqual(report['metrics']['values']['after_tax_yield_pct'],
+                                       14.4 * 0.68 - 0.2, places=3)
+                # category "options": linear break-evens are skipped.
+                self.assertNotIn('breakeven_fall_vs_zero_pct', report['metrics']['values'])
+                md = Path(get_idea(self.db, row[0])['report_path']).read_text()
+                self.assertIn('Key numbers (computed)', md)
+
+    def test_tax_rate_settings_validated(self):
+        self.assertEqual(self.config['profile']['marginal_tax_rate'], 0.32)
+        bad = self.dir / 'bad.toml'
+        bad.write_text(CONFIG.read_text().replace('marginal_tax_rate = 0.32', 'marginal_tax_rate = 0.9'))
+        with self.assertRaises(ValueError):
+            load_settings(bad)
+        bad.write_text(CONFIG.read_text().replace('[0.0, 0.32, 0.47]', '[0.0, "x"]'))
+        with self.assertRaises(ValueError):
+            load_settings(bad)
+
+    def test_only_one_idea_researched_at_a_time(self):
+        with self.db:
+            for t in ('A income idea', 'B income idea', 'C income idea'):
+                upsert_idea(self.db, {'title': t, 'score': 5})
+        w = self.worker()
+        w.schedule()
+        w.schedule()
+        self.assertEqual(self.db.execute("SELECT count(*) FROM ideas WHERE status='researching'").fetchone()[0], 1)
+
+    def test_owner_idea_goes_first(self):
+        with self.db:
+            upsert_idea(self.db, {'title': 'High score idea', 'score': 10})
+            upsert_idea(self.db, {'title': 'My own idea'}, origin='owner')
+        self.worker().schedule()
+        row = self.db.execute("SELECT title FROM ideas WHERE status='researching'").fetchone()
+        self.assertEqual(row[0], 'My own idea')
+
+    def test_zero_call_limit_means_unlimited(self):
+        from income_agent.state import reserve_model_call
+        for task_id in range(50):
+            self.assertTrue(reserve_model_call(self.db, task_id, 0))
+        self.assertEqual(calls_today(self.db), 50)
+
+    def test_daily_allowance_defers_without_burning_attempts(self):
+        self.config['runtime']['max_model_calls_per_day'] = 1
+        w = self.worker()
+        w.tick(max_tasks=5)
+        self.assertEqual(calls_today(self.db), 1)
+        deferred = self.db.execute("SELECT * FROM tasks WHERE kind='research'").fetchone()
+        self.assertEqual(deferred['status'], 'ready')
+        self.assertGreater(deferred['available_at'], 0)
+        self.assertEqual(deferred['attempts'], 0)
+
+    def test_web_search_rejection_falls_back_to_feeds(self):
+        backend = FakeBackend(fail_web=True)
+        w = self.worker(backend)
+        w.tick(max_tasks=1)  # discovery fails once on web search
+        self.assertTrue(self.db.execute("SELECT value FROM controls WHERE key='web_search_unavailable'").fetchone())
+        self.db.execute("UPDATE tasks SET available_at=0")
+        self.db.commit()
+        w.tick(max_tasks=1)
+        self.assertEqual(self.db.execute('SELECT count(*) FROM ideas').fetchone()[0], 2)
+        self.assertFalse(backend.calls[-1][1])
+
+    def test_config_problem_blocks_task(self):
+        class Blocking:
+            def complete(self, *a, **k):
+                raise ModelBlocked('OPENAI_API_KEY is not set')
+        w = self.worker(Blocking())
+        w.tick(max_tasks=1)
+        row = self.db.execute("SELECT status,error FROM tasks WHERE kind='discover'").fetchone()
+        self.assertEqual(row['status'], 'blocked')
+
+    def test_dismissed_idea_stops_research(self):
+        w = self.worker()
+        w.tick(max_tasks=1)
+        idea_id = self.db.execute("SELECT id FROM ideas WHERE status='researching'").fetchone()[0]
+        dashboard.idea_action(self.db, {'action': 'dismiss', 'id': idea_id})
+        self.assertEqual(get_idea(self.db, idea_id)['status'], 'dismissed')
+        w.tick(max_tasks=10)
+        self.assertEqual(notes_for(self.db, idea_id), [])
+
+
+class TestKeyFiguresStage(Base):
+    TITLE = 'In-flight income idea'
+
+    def start_idea(self, steps):
+        with self.db:
+            idea_id = upsert_idea(self.db, {'title': self.TITLE, 'score': 9})
+            set_idea_status(self.db, idea_id, 'researching')
+            for step in steps:
+                self.db.execute('INSERT INTO notes(idea_id,step,body,sources,mode,created_at) '
+                                "VALUES(?,?,?,?,?,0)", (idea_id, step, f'## {step}\n- notes', '[]', 'web search'))
+        return idea_id
+
+    def run_ticks(self, w, n=8):
+        for _ in range(n):
+            w.tick(max_tasks=10)
+            with self.db:
+                self.db.execute("UPDATE tasks SET available_at=0 WHERE status='ready'")
+
+    def idea_calls(self, backend, title):
+        return [p for p, _ in backend.calls if f'Idea: {title}\n' in p]
+
+    def test_full_pipeline_fills_key_numbers_from_figures(self):
+        backend = FakeBackend(summary=SUMMARY_NO_FIGURES)
+        w = self.worker(backend)
+        for _ in range(5):
+            w.tick(max_tasks=10)
+        title = 'Cash-secured puts on index ETFs'
+        self.assertEqual(len(self.idea_calls(backend, title)), 7)
+        idea_id = self.db.execute('SELECT id FROM ideas WHERE title=?', (title,)).fetchone()[0]
+        task = self.db.execute('SELECT * FROM tasks WHERE dedupe_key=?', (f'research:{idea_id}:figures',)).fetchone()
+        self.assertEqual(task['status'], 'complete')
+        self.assertEqual(calls_today(self.db), len(backend.calls))
+        report = get_idea(self.db, idea_id)['report']
+        m = report['metrics']
+        self.assertAlmostEqual(m['values']['gross_yield_trailing_pct'], 1.08266 / 10.57 * 100, places=3)
+        self.assertIn('excess_after_tax_pp', m['values'])
+        self.assertEqual(m['values']['benchmark_rate_pct'], 4.5)
+        self.assertFalse(any('Gross cash yield unknown' in x for x in m['warnings']))
+        self.assertFalse(any('No cash benchmark rate' in x for x in m['warnings']))
+        self.assertTrue(any('sources disagree on gross yield' in x for x in m['warnings']))
+        prov = report['metrics_inputs']['_provenance']
+        self.assertEqual(prov['income_per_unit_trailing_12m']['as_of'], '2026-12-11')
+        self.assertIn('cash_benchmark.rate_pct', prov)
+        self.assertIn('track_record', prov)
+        self.assertIn('key_figures', report)
+        self.assertTrue(any(t['title'].startswith('Track record vs cash: Cboe BXM') for t in m['tables']))
+        md = Path(get_idea(self.db, idea_id)['report_path']).read_text()
+        self.assertIn('**Figure sources**', md)
+        self.assertNotIn('`_provenance`', md)
+        summary_prompt = [p for p in self.idea_calls(backend, title) if '<research_notes>' in p][0]
+        self.assertIn('<key_figures>', summary_prompt)
+        self.assertIn('[key figures JSON: see <key_figures>]', summary_prompt)
+
+    def test_idea_with_summary_already_queued_still_summarises_without_figures(self):
+        idea_id = self.start_idea(['mechanics', 'evidence', 'risks', 'practical', 'playbook'])
+        with self.db:
+            enqueue(self.db, 'summarize', f'Executive summary: {self.TITLE}', f'summarize:{idea_id}',
+                    idea_id, priority=40)
+        backend = FakeBackend()
+        self.run_ticks(self.worker(backend), 3)
+        self.assertEqual(get_idea(self.db, idea_id)['status'], 'complete')
+        self.assertEqual(len(self.idea_calls(backend, self.TITLE)), 1)  # summary only: 6 for the idea
+        self.assertIsNone(self.db.execute('SELECT 1 FROM tasks WHERE dedupe_key=?',
+                                          (f'research:{idea_id}:figures',)).fetchone())
+        self.assertNotIn('key_figures', get_idea(self.db, idea_id)['report'])
+        self.assertEqual(calls_today(self.db), len(backend.calls))
+
+    def test_mid_research_idea_gets_figures_after_playbook_and_failures_count(self):
+        idea_id = self.start_idea(['mechanics', 'evidence', 'risks', 'practical'])
+        with self.db:
+            enqueue(self.db, 'research', f'Implementation playbook: {self.TITLE}',
+                    f'research:{idea_id}:playbook', idea_id, {'step': 'playbook'}, priority=40)
+        backend = FakeBackend(fail_figures=1)
+        self.run_ticks(self.worker(backend))
+        self.assertEqual(get_idea(self.db, idea_id)['status'], 'complete')
+        task = self.db.execute('SELECT * FROM tasks WHERE dedupe_key=?', (f'research:{idea_id}:figures',)).fetchone()
+        self.assertEqual((task['status'], task['attempts']), ('complete', 2))
+        # playbook + failed figures + figures + summary; the failed call is counted too.
+        self.assertEqual(len(self.idea_calls(backend, self.TITLE)), 4)
+        self.assertEqual(calls_today(self.db), len(backend.calls))
+        steps = [n['step'] for n in notes_for(self.db, idea_id)]
+        self.assertEqual(steps[-2:], ['playbook', 'figures'])
+        self.assertIn('_provenance', get_idea(self.db, idea_id)['report']['metrics_inputs'])
+
+    def test_missing_required_note_still_blocks(self):
+        idea_id = self.start_idea(['mechanics', 'evidence', 'risks', 'practical', 'figures'])
+        with self.db:
+            enqueue(self.db, 'summarize', f'Executive summary: {self.TITLE}', f'summarize:{idea_id}',
+                    idea_id, priority=40)
+        self.run_ticks(self.worker(), 1)
+        row = self.db.execute('SELECT status,error FROM tasks WHERE dedupe_key=?', (f'summarize:{idea_id}',)).fetchone()
+        self.assertEqual(row['status'], 'blocked')
+        self.assertIn('playbook', row['error'])
+
+
+def figures_text(**changes):
+    data = json.loads(json.dumps(FIGURES))
+    data.update(changes)
+    return '```json\n' + json.dumps(data) + '\n```'
+
+
+class TestFigures(unittest.TestCase):
+    def test_parse_unwraps_values_and_keeps_provenance(self):
+        f = research.parse_figures(FIGURES_NOTE)
+        t12 = f['fields']['income_per_unit_trailing_12m']
+        self.assertEqual(t12['value'], 1.08266)  # string "1.08266" coerced by metrics.num
+        self.assertEqual((t12['source'], t12['as_of'], t12['count']),
+                         ('https://www.globalxetfs.com.au/uyld', '2026-12-11', 12))
+        self.assertEqual(f['cash_benchmark']['rate_pct'], 4.5)
+        self.assertEqual(f['track_record']['max_drawdown_pct'], -35.8)
+        self.assertEqual(len(f['discrepancies']), 1)
+        self.assertEqual(f['warnings'], [])
+
+    def test_parse_garbage_returns_empty(self):
+        for text in ('no json here', '', None, '```json\n[1,2]\n```', '{"price": '):
+            self.assertEqual(research.parse_figures(text), {}, text)
+
+    def test_parse_unit_guards(self):
+        f = research.parse_figures(figures_text(
+            price={'value': 1.55, 'source': 'https://x.example/p', 'as_of': '2026-12-01'},
+            income_per_unit_run_rate_annual={'value': '8.16c', 'source': 'https://x.example/d', 'as_of': '2026-12-01'},
+            income_per_unit_trailing_12m={'value': 8.16, 'source': 'https://x.example/d', 'as_of': '2026-12-01',
+                                          'count': 12},
+            policy_rate_pct={'value': 0.0485, 'source': 'https://rba.example/', 'as_of': '2026-12-08'},
+            gross_cash_yield_pct={'value': 'unknown', 'source': 'https://x.example/', 'as_of': '2026-12-01'},
+            round_trip_cost_pct={'value': 0.1, 'source': 'http://insecure.example/', 'as_of': '2026-12-01'},
+            cash_benchmark={'name': 'Saver', 'rate_pct': 0.045, 'url': 'https://b.example/', 'as_of': '2026-12-01'}))
+        fields = f['fields']
+        self.assertNotIn('income_per_unit_run_rate_annual', fields)  # cents string rejected
+        self.assertNotIn('income_per_unit_trailing_12m', fields)  # 526 % yield: cents, not dollars
+        self.assertNotIn('policy_rate_pct', fields)  # fraction
+        self.assertNotIn('gross_cash_yield_pct', fields)
+        self.assertEqual(fields['round_trip_cost_pct']['source'], '')  # non-https dropped
+        self.assertNotIn('cash_benchmark', f)
+        joined = ' '.join(f['warnings'])
+        self.assertIn('cents instead of dollars', joined)
+        self.assertIn('policy_rate_pct = 0.0485 looks like a fraction', joined)
+        self.assertIn('cash_benchmark.rate_pct = 0.045 looks like a fraction', joined)
+
+    def test_trailing_count_must_match_frequency(self):
+        t12 = dict(FIGURES['income_per_unit_trailing_12m'], count=13)
+        f = research.parse_figures(figures_text(income_per_unit_trailing_12m=t12))
+        self.assertNotIn('income_per_unit_trailing_12m', f['fields'])
+        self.assertTrue(any('sums 13 declarations but payments_per_year is 12' in w for w in f['warnings']))
+
+    def test_merge_fills_gaps_with_provenance(self):
+        inputs, warnings = research.merge_figures({'price': None, 'cash_benchmark': {'rate_pct': None}},
+                                                  research.parse_figures(FIGURES_NOTE))
+        self.assertEqual(inputs['income_per_unit_trailing_12m'], 1.08266)
+        self.assertEqual(inputs['cash_benchmark']['url'], 'https://bank.example.com/saver')
+        self.assertEqual(inputs['policy_rate_pct'], 4.85)
+        self.assertEqual(set(inputs['_provenance']) >= {'price', 'income_per_unit_trailing_12m',
+                                                        'cash_benchmark.rate_pct', 'track_record'}, True)
+        self.assertFalse(any('replaced' in w or 'kept' in w for w in warnings))
+
+    def test_merge_replaces_unsourced_summary_values(self):
+        figures = research.parse_figures(FIGURES_NOTE)
+        inputs, warnings = research.merge_figures(
+            {'price': 9.0, 'cash_benchmark': {'name': 'Illustrative', 'rate_pct': 4.0},
+             'track_record': {'name': 'Remembered', 'annualised_total_return_pct': 9}}, figures)
+        self.assertEqual(inputs['price'], 10.57)
+        self.assertEqual(inputs['cash_benchmark']['rate_pct'], 4.5)
+        self.assertEqual(inputs['track_record']['name'], 'Cboe BXM')
+        joined = ' '.join(warnings)
+        self.assertIn('unsourced summary value 9 replaced by key figure 10.57', joined)
+        self.assertIn('unsourced summary rate 4% replaced by key figure 4.5%', joined)
+        self.assertIn('unsourced summary record replaced', joined)
+
+    def test_merge_keeps_sourced_summary_value_and_flags_conflict(self):
+        figures = research.parse_figures(FIGURES_NOTE)
+        inputs, warnings = research.merge_figures(
+            {'price': 9.0, 'payments_per_year': 12.2,
+             'input_sources': {'price': 'https://own.example/p', 'payments_per_year': 'https://own.example/d'},
+             'cash_benchmark': {'name': 'Big4 saver', 'rate_pct': 4.0, 'url': 'https://big4.example/'}}, figures)
+        self.assertEqual(inputs['price'], 9.0)
+        # Within 5 %: the sources agree, so the verified figure is used and recorded; no Check.
+        self.assertEqual(inputs['payments_per_year'], 12)
+        self.assertIn('payments_per_year', inputs['_provenance'])
+        self.assertEqual(inputs['cash_benchmark']['rate_pct'], 4.0)
+        self.assertNotIn('price', inputs['_provenance'])
+        joined = ' '.join(warnings)
+        self.assertIn('summary value 9 (https://own.example/p) differs from key figure 10.57', joined)
+        self.assertIn('summary rate 4% (Big4 saver, https://big4.example/) differs', joined)
+        self.assertNotIn('payments_per_year', joined)
+
+    def test_merge_ignores_figures_without_source_or_date(self):
+        f = research.parse_figures(figures_text(
+            price={'value': 10.57, 'source': '', 'as_of': '2026-12-11'},
+            cash_benchmark={'name': 'Saver', 'rate_pct': 4.5, 'url': 'https://b.example/', 'as_of': ''}))
+        inputs, warnings = research.merge_figures({}, f)
+        self.assertNotIn('price', inputs)
+        self.assertNotIn('cash_benchmark', inputs)
+        self.assertTrue(any('Key figure price ignored' in w for w in warnings))
+
+    def test_parse_summary_merges_before_compute(self):
+        figures = research.parse_figures(FIGURES_NOTE)
+        r = research.parse_summary(json.dumps(SUMMARY_NO_FIGURES), [],
+                                   {'jurisdiction': 'Australia', 'currency': 'AUD', 'marginal_tax_rate': 0.32},
+                                   {'category': 'dividends'}, figures)
+        v = r['metrics']['values']
+        self.assertAlmostEqual(v['after_tax_yield_pct'], 1.08266 / 10.57 * 100 * 0.68 - 0.35, places=3)
+        self.assertIn('breakeven_fall_vs_cash_pct', v)
+        self.assertEqual(r['key_figures'], figures)
+        # Without figures the same summary gives the old empty result.
+        old = research.parse_summary(json.dumps(SUMMARY_NO_FIGURES), [], None, None)
+        self.assertTrue(any('Gross cash yield unknown' in w for w in old['metrics']['warnings']))
+        self.assertNotIn('key_figures', old)
+
+    def test_prompts(self):
+        notes = [{'step': 'mechanics', 'body': 'How it works'}, {'step': 'figures', 'body': FIGURES_NOTE}]
+        task, data = research.summary_prompt({'title': 'UYLD'}, notes, research.parse_figures(FIGURES_NOTE))
+        self.assertIn('Rules for key_figures', task)
+        self.assertIn('<key_figures>', data)
+        self.assertEqual(data.count('"income_per_unit_trailing_12m"'), 1)  # JSON not sent twice
+        task, data = research.summary_prompt({'title': 'UYLD'}, notes[:1])
+        self.assertNotIn('key_figures', task + data)
+        big = research.parse_figures(figures_text(discrepancies=[
+            {'field': f'f{i}', 'values': 'x' * 200, 'sources': 'y'} for i in range(5)]))
+        for item in big['fields'].values():
+            item['note'] = 'n' * 600
+        self.assertLessEqual(len(research.figures_for_prompt(big)), research.FIGURES_PROMPT_LIMIT)
+        config = load_settings(CONFIG)
+        p = research.step_prompt(config, {'title': 'UYLD'}, 'figures', [], '', True)
+        self.assertIn('Research stage: Key figures check', p)
+        self.assertIn('in Australia', p)
+        self.assertNotIn('{jurisdiction}', p)
+        self.assertIn('Research date: ', p)
+        self.assertEqual(research.STEP_KEYS[-1], 'figures')
+
+
+class TestParsing(unittest.TestCase):
+    def test_extract_json_fenced_and_bare(self):
+        self.assertEqual(research.extract_json('x ```json\n{"a": 1}\n``` y'), {'a': 1})
+        self.assertEqual(research.extract_json('Here: {"a": {"b": 2}} done'), {'a': {'b': 2}})
+        with self.assertRaises(ValueError):
+            research.extract_json('no json')
+
+    def test_summary_normalisation(self):
+        r = research.parse_summary('{"verdict": "YOLO", "risk_rating": 9, "sources": ["javascript:x"]}', [])
+        self.assertEqual(r['verdict'], 'watch')
+        self.assertEqual(r['risk_rating'], 5)
+        self.assertEqual(r['sources'], [])
+
+    def test_feed_parsing_and_html_stripping(self):
+        items = sources.parse_feed(RSS)
+        self.assertEqual(items[0]['summary'], 'Put writing index beat')
+        self.assertEqual(len(items), 2)
+
+    def test_url_checks_reject_non_https_and_private(self):
+        with self.assertRaises(sources.FetchBlocked):
+            sources.check_url('http://example.com')
+        with self.assertRaises(sources.FetchBlocked):
+            sources.check_url('https://127.0.0.1/')
+
+    def test_codex_config_requires_openai_key_and_cli(self):
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(llm.shutil, 'which', return_value=None):
+            self.assertEqual(llm.codex_config(), ('', [
+                'Codex CLI is not installed or not on PATH', 'OPENAI_API_KEY is not set']))
+        with mock.patch.dict(os.environ, {'OPENAI_API_KEY': 'test-key'}, clear=True), \
+                mock.patch.object(llm.shutil, 'which', return_value='/usr/bin/codex'):
+            self.assertEqual(llm.codex_config(), ('test-key', []))
+
+
+class TestState(Base):
+    def test_dedupe(self):
+        with self.db:
+            self.assertIsNotNone(upsert_idea(self.db, {'title': 'The Wheel strategy'}))
+            self.assertIsNone(upsert_idea(self.db, {'title': 'wheel strategy!'}))
+            self.assertIsNotNone(enqueue(self.db, 'discover', 't', 'k'))
+            self.assertIsNone(enqueue(self.db, 'discover', 't', 'k'))
+
+    def test_pause_blocks_claims(self):
+        with self.db:
+            enqueue(self.db, 'discover', 't', 'k')
+        dashboard.control(self.db, {'action': 'pause'})
+        self.assertIsNone(claim(self.db, 300, 3))
+        dashboard.control(self.db, {'action': 'resume'})
+        self.assertIsNotNone(claim(self.db, 300, 3))
+
+
+class TestDashboard(Base):
+    def test_auth_and_state(self):
+        handler = dashboard.make_handler(str(CONFIG), str(self.dir / 'agent.sqlite3'), 'secret-token')
+        try:
+            server = ThreadingHTTPServer(('127.0.0.1', 0), handler)
+        except PermissionError:  # sandboxed agent runs; the supervisor's own test run has sockets
+            self.skipTest('local sockets are blocked in this sandbox')
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        base = f'http://127.0.0.1:{server.server_address[1]}'
+        try:
+            with self.assertRaises(HTTPError) as ctx:
+                request.urlopen(base + '/api/state')
+            self.assertEqual(ctx.exception.code, 401)
+            auth = {'Authorization': 'Bearer secret-token'}
+            req = request.Request(base + '/api/ideas', data=json.dumps({'action': 'add', 'title': 'Covered calls'}).encode(),
+                                  headers={**auth, 'Content-Type': 'application/json'})
+            request.urlopen(req)
+            state = json.load(request.urlopen(request.Request(base + '/api/state', headers=auth)))
+            self.assertEqual(state['ideas'][0]['title'], 'Covered calls')
+            self.assertEqual(state['ideas'][0]['status'], 'queued')
+            detail = json.load(request.urlopen(request.Request(base + f'/api/ideas/{state["ideas"][0]["id"]}', headers=auth)))
+            self.assertEqual(detail['notes'], [])
+            page = request.urlopen(base + '/').read().decode()
+            self.assertIn('Income ideas', page)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+def _in_use(*_):
+    raise OSError(errno.EADDRINUSE, 'Address already in use')
+
+
+class _FakeResponse(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+
+class _FakeOpener:
+    def __init__(self, body=None, error=None):
+        self.body, self.error, self.calls = body, error, []
+
+    def open(self, url, timeout=None):
+        self.calls.append((url, timeout))
+        if self.error:
+            raise self.error
+        return _FakeResponse(self.body)
+
+
+class TestDashboardPort(unittest.TestCase):
+    """Offline: no real sockets; a second Income Desk dashboard must not cause a crash loop."""
+
+    def setUp(self):
+        self.sleeps, self.logs, self.probes = [], [], []
+
+    def bind(self, factory, occupant, **kw):
+        def probe(host, port):
+            self.probes.append((host, port))
+            return occupant
+        return dashboard.bind_server('127.0.0.1', 8767, object(), factory=factory, probe=probe,
+                                     sleep=self.sleeps.append,
+                                     log=lambda msg, **_: self.logs.append(msg), **kw)
+
+    def test_free_port_binds_once_without_probe_or_sleep(self):
+        calls = []
+        result = self.bind(lambda *a: calls.append(a) or 'server', None)
+        self.assertEqual(result, 'server')
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(self.probes, [])
+        self.assertEqual(self.sleeps, [])
+
+    def test_waits_for_other_income_desk_then_takes_over(self):
+        attempts = iter([_in_use, _in_use, lambda *a: 'server'])
+        result = self.bind(lambda *a: next(attempts)(*a),
+                           {'status': 'ok', 'app': 'income-desk', 'version': '0.4.9'})
+        self.assertEqual(result, 'server')
+        self.assertEqual(self.sleeps, [5, 5])
+        self.assertEqual(len(self.logs), 1)  # rate-limited
+        self.assertIn('version 0.4.9', self.logs[0])
+        self.assertIn('lsof -nP -iTCP:8767 -sTCP:LISTEN', self.logs[0])
+
+    def test_wait_log_repeats_after_interval_and_names_legacy(self):
+        attempts = iter([_in_use, _in_use, _in_use, lambda *a: 'server'])
+        ticks = iter([0, 100, 700, 700])
+        self.bind(lambda *a: next(attempts)(*a), {'status': 'ok'}, clock=lambda: next(ticks))
+        self.assertEqual(len(self.logs), 2)
+        self.assertIn('legacy/unknown', self.logs[0])
+
+    def test_foreign_program_fails_fast(self):
+        with self.assertRaises(ValueError) as ctx:
+            self.bind(_in_use, None)
+        self.assertIn('try --port 8768', str(ctx.exception))
+        self.assertEqual(self.sleeps, [])
+
+    def test_other_os_errors_propagate(self):
+        def denied(*_):
+            raise PermissionError(errno.EACCES, 'denied')
+        with self.assertRaises(PermissionError):
+            self.bind(denied, {'app': 'income-desk'})
+        self.assertEqual(self.probes, [])
+
+    def test_default_factory_uses_daemon_threads(self):
+        self.assertTrue(dashboard._Server.daemon_threads)
+        self.assertTrue(issubclass(dashboard._Server, ThreadingHTTPServer))
+
+    def test_occupant_probe(self):
+        new = {'status': 'ok', 'app': 'income-desk', 'version': '0.6.0'}
+        opener = _FakeOpener(json.dumps(new).encode())
+        self.assertEqual(dashboard.income_desk_occupant('0.0.0.0', 8767, opener=opener), new)
+        self.assertEqual(opener.calls[0][0], 'http://127.0.0.1:8767/healthz')
+        self.assertLessEqual(opener.calls[0][1], 2)
+        legacy = _FakeOpener(b'{"status": "ok"}')
+        self.assertEqual(dashboard.income_desk_occupant('127.0.0.1', 8767, opener=legacy), {'status': 'ok'})
+        for opener in (_FakeOpener(b'{"hello": 1}'), _FakeOpener(b'not json'), _FakeOpener(b'[1]'),
+                       _FakeOpener(b'{"status": "ok", "app": "other"}'),
+                       _FakeOpener(error=URLError('refused')), _FakeOpener(error=TimeoutError())):
+            self.assertIsNone(dashboard.income_desk_occupant('localhost', 8767, opener=opener))
+        ipv6 = _FakeOpener(error=URLError('x'))
+        dashboard.income_desk_occupant('::', 8767, opener=ipv6)
+        self.assertEqual(ipv6.calls[0][0], 'http://[::1]:8767/healthz')
+
+    def test_default_probe_bypasses_proxies(self):
+        built = []
+
+        def fake_build(*handlers):
+            built.extend(handlers)
+            return _FakeOpener(error=URLError('x'))
+        with mock.patch.object(dashboard.urllib.request, 'build_opener', fake_build), \
+                mock.patch.dict(os.environ, {'http_proxy': 'http://proxy.invalid:3128'}):
+            self.assertIsNone(dashboard.income_desk_occupant('127.0.0.1', 8767))
+        proxies = [h for h in built if isinstance(h, request.ProxyHandler)]
+        self.assertEqual(len(proxies), 1)
+        self.assertEqual(proxies[0].proxies, {})
+
+    def test_healthz_identifies_app_without_token(self):
+        handler_cls = dashboard.make_handler(str(CONFIG), '/nonexistent/agent.sqlite3', 'secret-token')
+        handler = handler_cls.__new__(handler_cls)
+        handler.path, handler.command, handler.requestline = '/healthz', 'GET', 'GET /healthz HTTP/1.1'
+        handler.request_version, handler.client_address = 'HTTP/1.1', ('127.0.0.1', 0)
+        handler.headers, handler.wfile = {'Host': '127.0.0.1:8767'}, io.BytesIO()
+        handler.do_GET()
+        raw = handler.wfile.getvalue().decode()
+        self.assertIn(' 200 ', raw.splitlines()[0])
+        body = json.loads(raw.split('\r\n\r\n', 1)[1])
+        self.assertEqual(body, {'status': 'ok', 'app': 'income-desk', 'version': dashboard.__version__})
+
+    def test_stop_while_waiting_exits_cleanly(self):
+        real_bind = dashboard.bind_server
+
+        def interrupted(*_):
+            raise KeyboardInterrupt  # what the SIGTERM handler raises
+
+        def waiting_bind(host, port, handler):
+            return real_bind(host, port, handler, factory=_in_use,
+                             probe=lambda *_: {'app': 'income-desk', 'version': '0.4.0'},
+                             sleep=interrupted, log=lambda *a, **k: None)
+        previous = signal.getsignal(signal.SIGTERM)
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(dashboard, 'bind_server', waiting_bind), \
+                mock.patch.dict(os.environ, {'INCOME_DASHBOARD_TOKEN': ''}), \
+                mock.patch('builtins.print'):
+            try:
+                self.assertIsNone(dashboard.serve(str(CONFIG), str(Path(tmp) / 'agent.sqlite3')))
+                handler = signal.getsignal(signal.SIGTERM)
+                self.assertNotEqual(handler, previous)
+                with self.assertRaises(KeyboardInterrupt):
+                    handler(signal.SIGTERM, None)
+            finally:
+                signal.signal(signal.SIGTERM, previous)
+
+
+if __name__ == '__main__':
+    unittest.main()

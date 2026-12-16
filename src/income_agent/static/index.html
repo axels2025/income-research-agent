@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Income Desk · Research agent</title><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script></head>
+<body>
+<aside>
+  <a class="brand" href="/">income<span>desk</span><small>INCOME IDEAS RESEARCH</small></a>
+  <div class="aside-label">INVESTOR PROFILE</div>
+  <dl id="profile" class="profile"></dl>
+  <div class="sidebar-note"><span class="badge">HOW IT WORKS</span><h3>Find widely.<br>Research one deeply.</h3><p>The agent scans news and the web for monthly or quarterly income ideas, then works through one idea at a time: mechanics, evidence, risks, practicalities, a playbook and an executive summary.</p></div>
+  <div class="aside-footer">Research, not financial advice.<br><span>Verify every figure before acting.</span></div>
+</aside>
+<main>
+  <header>
+    <div><div class="eyebrow">RESEARCH DESK / CODEX AGENT · <span id="version">v—</span></div><h1>Income ideas</h1><p>Every idea found, the one being researched now, and finished executive summaries.</p></div>
+    <div class="header-actions"><span id="connection" role="status">Connecting</span><button id="discover" disabled>Discover new ideas</button><span id="discovery-status" role="status"></span><button id="pause" disabled>Pause worker</button></div>
+  </header>
+
+  <section id="login" class="login" hidden><div><h2>Connect to your agent</h2><p>Enter the token from <code>data/.dashboard-token</code>.</p></div><form id="login-form"><label for="token">Dashboard token</label><input type="password" id="token" required autocomplete="off"><button>Connect</button></form></section>
+  <div id="error" class="error" role="alert" hidden></div>
+  <div id="notices"></div>
+  <section id="key-improvements" class="key-improvements" aria-labelledby="key-heading" hidden>
+    <div class="eyebrow" id="key-heading">KEY AGENT IMPROVEMENTS</div>
+    <ul id="key-list"></ul>
+  </section>
+
+  <section class="panel current" aria-labelledby="current-heading">
+    <div class="section-heading"><div><div class="eyebrow">RESEARCHING NOW</div><h2 id="current-heading">No idea in research</h2></div><span id="clock">Waiting for worker state</span></div>
+    <ol id="pipeline" class="pipeline" aria-label="Research stages"></ol>
+    <p id="current-context" class="context"></p>
+  </section>
+
+  <div class="split">
+    <section class="panel" aria-labelledby="ideas-heading">
+      <div class="section-heading"><div><div class="eyebrow">FOUND ONLINE</div><h2 id="ideas-heading">Idea list</h2></div><span id="idea-count"></span></div>
+      <div class="tabs" role="group" aria-label="Filter ideas">
+        <button class="selected" data-filter="all" aria-pressed="true">All</button>
+        <button data-filter="waiting" aria-pressed="false">Waiting</button>
+        <button data-filter="complete" aria-pressed="false">Researched</button>
+        <button data-filter="dismissed" aria-pressed="false">Dismissed</button>
+      </div>
+      <div id="ideas" class="ideas"><p class="empty">Loading ideas…</p></div>
+      <form id="add-form" class="add-form"><label for="add-title">Add your own idea</label><div><input id="add-title" maxlength="200" placeholder="e.g. Covered calls on high-dividend ASX shares" required><button>Research next</button></div></form>
+    </section>
+
+    <section class="panel report" aria-labelledby="report-heading">
+      <div class="section-heading"><div><div class="eyebrow">EXECUTIVE SUMMARY</div><h2 id="report-heading">Select an idea</h2></div><span id="report-meta"></span></div>
+      <div id="report"><p class="empty">Choose an idea from the list to see its summary and research notes.</p></div>
+    </section>
+  </div>
+
+  <section class="panel" id="improvements-section" aria-labelledby="improvements-heading">
+    <div class="section-heading"><div><div class="eyebrow">SELF-IMPROVEMENT</div><h2 id="improvements-heading">Agent improvements by version</h2></div><span id="cycle-status">No improvement cycles yet</span></div>
+    <p class="context">After each finished research run, Codex evaluates it, plans one improvement, has an independent Codex critic check the plan, implements and tests it, and deploys a new version. A Codex reviewer then judges the first idea researched on the new version and keeps it or rolls it back before the next cycle.</p>
+    <div id="improvements"></div>
+  </section>
+
+  <div class="bottom-grid">
+    <section class="panel"><div class="section-heading"><h2>Activity journal</h2><span>Updates every 4 seconds</span></div><ol id="events" class="events"></ol></section>
+    <section class="panel operating"><div class="eyebrow">WORKER</div><h2>Limits &amp; status</h2>
+      <dl><div><dt>Model calls today (UTC)</dt><dd id="usage">—</dd></div><div><dt>Backend</dt><dd id="backend">—</dd></div><div><dt>Web search</dt><dd id="websearch">—</dd></div><div><dt>Last heartbeat</dt><dd id="heartbeat">—</dd></div></dl>
+      <h3 class="sub">Needs attention</h3><div id="attention"><p class="muted">Nothing blocked.</p></div>
+    </section>
+  </div>
+  <footer>Live state from the worker · No simulated progress · Not financial advice</footer>
+</main>
+</body></html>

@@ -1,0 +1,663 @@
+"""Prompts, research stages, response parsing and report rendering."""
+
+from datetime import date
+import json
+import re
+
+from income_agent import metrics
+from income_agent.state import clean_sources
+
+STEPS = [
+    (
+        'mechanics',
+        'How it works',
+        'Explain precisely how this generates monthly or quarterly cash flow: instruments, '
+        'the exact trade or holding set-up, where the income comes from (who pays it and why), '
+        'payout timing, and what a genuinely conservative version looks like versus an '
+        'aggressive one. For a trading system, write out the complete rule set (universe, '
+        'entry, exit, position sizing, stop/kill rules) so it could be followed mechanically. '
+        'For a structured product (reverse convertible, express/autocallable certificate, '
+        'bonus certificate, AT1 note), name the issuer, coupon, underlying, barrier, '
+        'term, call/knock-in conditions and what the investor gets back in each case.',
+    ),
+    (
+        'evidence',
+        'Returns & evidence',
+        'Find hard evidence for realistic returns: long-run benchmark or index data, academic '
+        'or practitioner studies, fund/ETF track records, distribution histories. Give yield '
+        'ranges net of fees and costs, and separate total return from distributions (return of '
+        'capital counts). Flag marketing claims that are not backed by data. Use one '
+        'explicitly named ongoing (not intro/bonus) cash benchmark and state the after-tax '
+        "comparison at the investor's marginal tax rate.\n"
+        'Name ONE proxy track record closest to the proposed implementation (index, ETF or '
+        'fund; prefer primary factsheets) and report, all for the same window: start and end '
+        'month, live or backtest, currency, annualised total return after fund fees, '
+        'annualised volatility, maximum drawdown, longest drawdown in months, worst calendar '
+        'year, published Sharpe/Sortino, and the same-period cash return in the record\'s '
+        'currency (e.g. the factsheet\'s T-bill index or the 3-month T-bill average over that '
+        'window). Put-write and buy-write index returns already include the T-bill collateral '
+        "interest, so compare them with same-period cash, not today's rate. Write unknown "
+        'for any figure you cannot source.\n'
+        'Trading systems: prefer live, audited or out-of-sample results over backtests; for '
+        'a backtest state the period, the costs and slippage assumed, the number of trades and '
+        'how many variants were tried, and discount it for overfitting. Structured products: '
+        "compare the coupon with the issuer's own bond yield for the same term and estimate "
+        'the embedded option premium the issuer keeps.',
+    ),
+    (
+        'risks',
+        'Risks & stress tests',
+        'Stress-test it: what happened in 2008, March 2020 and 2022 (or the closest '
+        'equivalents)? Maximum drawdown, tail risk, margin calls and forced liquidation, '
+        'liquidity, counterparty, rate and currency risk, sequence risk for someone living on '
+        'the income. Describe a realistic bad year in numbers.',
+    ),
+    (
+        'practical',
+        'Requirements, costs & tax',
+        'Practical requirements for an investor in {jurisdiction}: minimum and sensible capital, '
+        'broker/account type and approvals (e.g. options levels, margin), available products '
+        'locally, fees and spreads, tax treatment of the income in {jurisdiction}, reporting '
+        'burden, time commitment per month, and regulatory warnings. State the round-trip '
+        'cost (brokerage + spreads to buy and sell once, or one year of option trading) as a '
+        '% of a stated capital amount.',
+    ),
+    (
+        'playbook',
+        'Implementation playbook',
+        'A concrete, conservative starting plan: pilot/paper-trading phase, position sizing as a '
+        'share of capital, entry and exit rules, risk limits, what to do when it goes wrong, '
+        'monitoring cadence, and explicit kill criteria for abandoning the strategy. Use one '
+        'explicitly named ongoing (not intro/bonus) cash benchmark and state the after-tax '
+        "comparison at the investor's marginal tax rate.",
+    ),
+    (
+        'figures',
+        'Key figures check',
+        'Build a verified data sheet of the numbers the calculator needs. Search the web for '
+        'each figure and rank sources: issuer distribution notices and factsheets, exchange '
+        'pages, and bank or central-bank pages first; use aggregator sites (yield trackers, '
+        'broker summaries) only as the second, cross-check source, never as the only one.\n'
+        'Units: percentages as percentage points (4.85, not 0.0485); money per unit in the '
+        'quote currency in dollars, not cents (0.0812, not 8.12).\n'
+        '- price: latest unit price or NAV, with its date.\n'
+        '- income_per_unit_trailing_12m: list the most recent distribution declarations up to '
+        'the research date, one per payment period (12 for monthly, 4 for quarterly), '
+        'including a declared payout whose ex-date has passed but which is not paid yet. Put '
+        'every counted declaration in "note" as ex-date and amount, set "count" to the number '
+        'of declarations summed, and check that count equals payments_per_year (no 13th '
+        'month, no missing quarter).\n'
+        '- income_per_unit_run_rate_annual: latest regular payout x payments per year, '
+        'excluding one-off, special or year-end top-up payouts (name them in "note").\n'
+        '- gross_cash_yield_pct: only when the idea has no unit price (e.g. a fund or deposit '
+        'quoted as a yield); else null.\n'
+        '- round_trip_cost_pct: brokerage + spreads to buy and sell once on the stated capital.\n'
+        '- cash_benchmark: the best CURRENT ongoing, unconditional (no intro or bonus) cash '
+        'rate available to an investor in {jurisdiction}, from the bank\'s own rate page, with '
+        'its date. Never use an "illustrative" or "assumed" rate.\n'
+        '- policy_rate_pct: the current central-bank policy rate for {jurisdiction}, from the '
+        'central bank\'s own page, with the decision date.\n'
+        '- track_record: CHECK the proxy record named in the Returns & evidence notes against '
+        'its primary factsheet (do not choose a new proxy unless that one is unusable; say so '
+        'in "note"); all figures from one window.\n'
+        '- discrepancies: every key figure whose second source differs by more than 5%.\n'
+        'After short Markdown notes, give ONE fenced ```json block (under about 3,000 '
+        'characters; null for any figure you cannot source, never estimate) shaped exactly '
+        'like this, then the "## Sources" section:\n'
+        '{"price": {"value": 10.57, "source": "https://...", "as_of": "YYYY-MM-DD", "note": ""}, '
+        '"income_per_unit_trailing_12m": {"value": null, "source": "", "as_of": "", '
+        '"count": 12, "note": "ex-date amount; ..."}, '
+        '"income_per_unit_run_rate_annual": {...same keys...}, '
+        '"payments_per_year": {...}, "gross_cash_yield_pct": {...}, '
+        '"round_trip_cost_pct": {...}, "policy_rate_pct": {...}, '
+        '"cash_benchmark": {"name": "", "rate_pct": null, "url": "https://...", '
+        '"as_of": "YYYY-MM-DD", "conditions": "ongoing, unconditional"}, '
+        '"track_record": {"name": "", "url": "https://...", "as_of": "YYYY-MM-DD", '
+        '"kind": "live|backtest|mixed", "currency": "", "start": "YYYY-MM", "end": "YYYY-MM", '
+        '"annualised_total_return_pct": null, "annualised_volatility_pct": null, '
+        '"max_drawdown_pct": null, "longest_drawdown_months": null, '
+        '"worst_calendar_year_pct": null, "same_period_cash_return_pct": null, '
+        '"sharpe_published": null, "sortino_published": null, "fees_included": true}, '
+        '"discrepancies": [{"field": "", "values": "", "sources": ""}]}',
+    ),
+]
+STEP_KEYS = [s[0] for s in STEPS]
+# Steps the summary can run without: ideas whose summarize task was queued before the
+# step existed must still complete.
+OPTIONAL_STEPS = {'figures'}
+STAGES = ['Discovered'] + [s[1] for s in STEPS] + ['Executive summary']
+
+
+def profile_text(config):
+    p = config['profile']
+    lines = [
+        f'Jurisdiction / tax residence: {p["jurisdiction"]}',
+        f'Currency: {p["currency"]}',
+        f'Risk tolerance: {p["risk_tolerance"]}',
+        f'Goal: {p["goal"]}',
+        f'Capital available: {p["capital"]}',
+    ]
+    if p.get('marginal_tax_rate') is not None:
+        lines.append(f'Assumed marginal tax rate: {p["marginal_tax_rate"] * 100:.0f}% '
+                     '(for after-tax comparisons)')
+    lines += [f'Constraint: {c}' for c in p['constraints']]
+    return '\n'.join(lines)
+
+
+def instructions(config):
+    return (
+        'You are a sceptical, evidence-driven investment research analyst working for one '
+        'private investor. You research ideas that may produce monthly or quarterly income. '
+        'Your job is to find the truth, not to sell: quote realistic numbers, distinguish '
+        'evidence from claims, always state downside and worst cases, and say plainly when an '
+        'idea is unattractive. Cite sources by URL. Use dates for any market data. Never invent '
+        'figures; write "unknown" when evidence is missing. This is research, not personal '
+        'financial advice.\n\nInvestor profile:\n' + profile_text(config)
+    )
+
+
+def extract_json(text):
+    """Return the first JSON object in a model reply (fenced or bare)."""
+    fenced = re.search(r'```(?:json)?\s*(\{.*?\})\s*```', text, re.S)
+    candidates = [fenced.group(1)] if fenced else []
+    start = text.find('{')
+    if start != -1:
+        candidates.append(text[start : text.rfind('}') + 1])
+    for candidate in candidates:
+        try:
+            value = json.loads(candidate)
+        except ValueError:
+            continue
+        if isinstance(value, dict):
+            return value
+    raise ValueError('Model reply did not contain a JSON object')
+
+
+def discovery_prompt(config, digest_text, existing_titles, web):
+    d = config['discovery']
+    n = config['runtime']['max_ideas_per_discovery']
+    parts = [
+        f'Find up to {n} distinct investment, trading or other financial ideas that can produce '
+        'MONTHLY or QUARTERLY income for the investor above. Cover a range of categories '
+        '(options income, dividend/distribution assets, fixed income and credit, real assets, '
+        'structured products, rules-based trading systems, business-like income streams). Prefer ideas with '
+        'current relevance and credible public evidence. Include conservative ideas, and '
+        'include popular-but-risky ones only if you score them honestly.',
+    ]
+    if d['themes']:
+        parts.append('Themes the investor is interested in: ' + '; '.join(d['themes']))
+    if d['seed_ideas']:
+        parts.append('Example of the kind of idea wanted: ' + '; '.join(d['seed_ideas']))
+    if existing_titles:
+        parts.append(
+            'Already on the list — do NOT repeat these or close variants:\n- '
+            + '\n- '.join(existing_titles[:80])
+        )
+    if web:
+        parts.append('Search the web for recent articles, forum discussions and data.')
+    if digest_text:
+        parts.append('Recent headlines collected from news and feeds:\n' + digest_text)
+    parts.append(
+        'Reply with only a JSON object:\n'
+        '{"ideas": [{"title": "short specific name", "category": "options|dividends|fixed '
+        'income|credit|real assets|structured products|trading system|alternatives|business|other", "frequency": "monthly|'
+        'quarterly|weekly|varies", "estimated_yield": "e.g. 0.5-1% per month (claimed)", '
+        '"risk": "low|medium|high|very high", "summary": "2-3 sentences", "why_now": "1 '
+        'sentence", "score": 0-10 attractiveness for this investor after risk, "sources": '
+        '["https://..."]}]}'
+    )
+    return '\n\n'.join(parts)
+
+
+def parse_discovery(text):
+    ideas = extract_json(text).get('ideas')
+    if not isinstance(ideas, list):
+        raise ValueError('Discovery reply has no ideas list')
+    return [i for i in ideas if isinstance(i, dict) and str(i.get('title', '')).strip()]
+
+
+def idea_brief(idea):
+    lines = [f'Idea: {idea["title"]}']
+    for label, key in (
+        ('Category', 'category'),
+        ('Frequency', 'frequency'),
+        ('Claimed yield', 'estimated_yield'),
+        ('Initial risk view', 'risk'),
+        ('Summary', 'summary'),
+    ):
+        if idea.get(key):
+            lines.append(f'{label}: {idea[key]}')
+    return '\n'.join(lines)
+
+
+def step_prompt(config, idea, step_key, prior_notes, digest_text, web):
+    _, label, task = STEPS[STEP_KEYS.index(step_key)]
+    task = task.replace('{jurisdiction}', str(config['profile']['jurisdiction']))
+    parts = [idea_brief(idea), f'Research date: {date.today().isoformat()}',
+             f'Research stage: {label}\n{task}']
+    if prior_notes:
+        parts.append(
+            'Notes from earlier stages (build on them, do not repeat them):\n'
+            + '\n\n'.join(f'## {n["step"]}\n{n["body"][:4000]}' for n in prior_notes)
+        )
+    if web:
+        parts.append('Search the web thoroughly for this stage. Prefer primary sources and data.')
+    if digest_text:
+        parts.append('Related recent headlines (may be noisy):\n' + digest_text)
+    parts.append(
+        'Write detailed research notes in Markdown (headings, bullets, concrete numbers with '
+        'dates and sources). End with a section "## Sources" listing each URL you relied on.'
+    )
+    return '\n\n'.join(parts)
+
+
+def sources_from_text(text):
+    urls = re.findall(r'https?://[^\s<>\]\)"\'`]+', text)
+    return [{'url': u.rstrip('.,;:'), 'title': u.rstrip('.,;:')} for u in urls]
+
+
+# ---- key figures (the "figures" stage) ------------------------------------------------
+FIGURE_FIELDS = ('price', 'income_per_unit_trailing_12m', 'income_per_unit_run_rate_annual',
+                 'payments_per_year', 'gross_cash_yield_pct', 'round_trip_cost_pct',
+                 'franking_company_tax_rate_pct', 'franked_share_pct', 'policy_rate_pct')
+# Yield/rate fields that get the "looks like a fraction" guard (costs are exempt: 0.1 % is normal).
+FRACTION_GUARDED = {'gross_cash_yield_pct', 'policy_rate_pct'}
+TR_NUMERIC = ('annualised_total_return_pct', 'annualised_volatility_pct', 'max_drawdown_pct',
+              'longest_drawdown_months', 'worst_calendar_year_pct', 'same_period_cash_return_pct',
+              'sharpe_published', 'sortino_published')
+TR_FRACTION_GUARDED = ('annualised_total_return_pct', 'annualised_volatility_pct',
+                       'max_drawdown_pct', 'same_period_cash_return_pct')
+FIGURES_PROMPT_LIMIT = 3000
+MERGE_TOLERANCE = 0.05
+_JSON_BLOCK = re.compile(r'```(?:json)?\s*\{.*?\}\s*```', re.S)
+
+
+def _https(url):
+    url = str(url or '').strip()
+    return url if url.startswith('https://') and len(url) <= 500 and not re.search(r'\s', url) else ''
+
+
+def _as_of(value):
+    value = str(value or '').strip()[:10]
+    return value if re.fullmatch(r'\d{4}-\d{2}(?:-\d{2})?', value) else ''
+
+
+def _value(raw):
+    """A number from a plain value or a {"value": ...} wrapper (metrics.num rules)."""
+    return metrics.num(raw.get('value') if isinstance(raw, dict) else raw)
+
+
+def parse_figures(text):
+    """Parse the key-figures JSON block. Never raises; returns {} when there is none.
+
+    Result: {"fields": {key: {value, source, as_of, note[, count]}}, "cash_benchmark",
+    "track_record", "discrepancies": [str], "warnings": [str]}. Units go through the same
+    guards as metrics.compute (cents strings rejected, fractions and cents-sized yields
+    flagged); a figure failing a guard is dropped with a warning rather than used."""
+    try:
+        return _parse_figures(text)
+    except Exception:
+        return {}
+
+
+def _parse_figures(text):
+    data = extract_json(str(text or ''))
+    fields, warnings = {}, []
+
+    def drop(key, why):
+        fields.pop(key, None)
+        warnings.append(f'Key figure {key} {why}; not used.')
+
+    for key in FIGURE_FIELDS:
+        raw = data.get(key)
+        value = _value(raw)
+        if value is None:
+            continue
+        meta = raw if isinstance(raw, dict) else {}
+        item = {'value': value, 'source': _https(meta.get('source') or meta.get('url')),
+                'as_of': _as_of(meta.get('as_of')), 'note': str(meta.get('note') or '')[:600]}
+        count = metrics.num(meta.get('count'))
+        if count is not None:
+            item['count'] = count
+        fields[key] = item
+        if key in FRACTION_GUARDED and metrics.looks_like_fraction(value):
+            drop(key, f'= {value:g} looks like a fraction (4.85 means 4.85 %)')
+    for key in ('franked_share_pct', 'franking_company_tax_rate_pct'):
+        if key in fields and 0 < fields[key]['value'] <= 1:
+            drop(key, f'= {fields[key]["value"]:g} looks like a fraction (100 = 100 %)')
+    price = fields.get('price', {}).get('value')
+    if price is not None and price <= 0:
+        drop('price', f'= {price:g} is not positive')
+        price = None
+    for key in ('income_per_unit_trailing_12m', 'income_per_unit_run_rate_annual'):
+        if key in fields and metrics.looks_like_cents(fields[key]['value'], price):
+            drop(key, f'= {fields[key]["value"]:g} implies a yield above 25 % at price '
+                      f'{price:g} (cents instead of dollars?)')
+    t12 = fields.get('income_per_unit_trailing_12m')
+    payments = fields.get('payments_per_year', {}).get('value')
+    if t12 and t12.get('count') is not None and payments and t12['count'] != payments:
+        drop('income_per_unit_trailing_12m',
+             f'sums {t12["count"]:g} declarations but payments_per_year is {payments:g} '
+             '(double-counted or missing payout?)')
+    out = {'fields': fields}
+
+    bench = data.get('cash_benchmark')
+    if isinstance(bench, dict):
+        rate = _value(bench.get('rate_pct'))
+        if metrics.looks_like_fraction(rate):
+            warnings.append(f'Key figure cash_benchmark.rate_pct = {rate:g} looks like a fraction '
+                            '(4.85 means 4.85 %); not used.')
+            rate = None
+        if rate is not None:
+            out['cash_benchmark'] = {
+                'name': str(bench.get('name') or '')[:160], 'rate_pct': rate,
+                'url': _https(bench.get('url') or bench.get('source')),
+                'as_of': _as_of(bench.get('as_of')), 'conditions': str(bench.get('conditions') or '')[:300]}
+
+    tr = data.get('track_record')
+    if isinstance(tr, dict) and str(tr.get('name') or '').strip():
+        clean = {k: str(tr.get(k) or '').strip()[:160] for k in ('name', 'kind', 'currency', 'start', 'end')}
+        clean['url'] = _https(tr.get('url') or tr.get('source'))
+        clean['as_of'] = _as_of(tr.get('as_of'))
+        for key in TR_NUMERIC:
+            clean[key] = _value(tr.get(key))
+        for key in TR_FRACTION_GUARDED:
+            if metrics.looks_like_fraction(clean[key]):
+                warnings.append(f'Key figure track_record.{key} = {clean[key]:g} looks like a '
+                                'fraction; not used.')
+                clean[key] = None
+        if isinstance(tr.get('fees_included'), bool):
+            clean['fees_included'] = tr['fees_included']
+        if any(clean[k] is not None for k in TR_NUMERIC):
+            out['track_record'] = clean
+
+    disc = data.get('discrepancies')
+    lines = []
+    for d in disc if isinstance(disc, list) else []:
+        if isinstance(d, dict) and str(d.get('field') or '').strip():
+            lines.append(f'Key figures: sources disagree on {d.get("field")}: {d.get("values", "")} '
+                         f'({d.get("sources", "")})'[:300])
+    out['discrepancies'] = lines[:5]
+    out['warnings'] = warnings
+    return out
+
+
+def _differs(a, b):
+    return abs(a - b) > MERGE_TOLERANCE * max(abs(a), abs(b))
+
+
+def merge_figures(inputs, figures):
+    """Merge parsed key figures into the summary's metrics_inputs; returns (inputs, warnings).
+
+    Precedence per field: a key figure with an https source and an as-of date fills a
+    missing value and replaces a summary value that has no source of its own (summary
+    sources: metrics_inputs.input_sources[field], cash_benchmark.url, track_record.url).
+    When both are sourced and differ by more than 5 % the summary value is kept and a
+    Check names both; when both are sourced and agree, the key figure is used. Fields
+    backed by a key figure are listed in inputs["_provenance"]."""
+    inputs = dict(inputs) if isinstance(inputs, dict) else {}
+    figures = figures if isinstance(figures, dict) else {}
+    warnings = [str(w) for w in (figures.get('warnings') or []) + (figures.get('discrepancies') or [])]
+    own = inputs.get('input_sources') if isinstance(inputs.get('input_sources'), dict) else {}
+    prov = {}
+
+    def usable(source, as_of, key):
+        if source and as_of:
+            return True
+        warnings.append(f'Key figure {key} ignored: it needs an https source and an as-of date.')
+        return False
+
+    for key, item in (figures.get('fields') or {}).items():
+        if key not in FIGURE_FIELDS or not usable(item.get('source'), item.get('as_of'), key):
+            continue
+        fv, sv, s_src = item['value'], metrics.num(inputs.get(key)), _https(own.get(key))
+        where = f'{item["source"]}, as of {item["as_of"]}'
+        if sv is not None and s_src:
+            if _differs(sv, fv):
+                warnings.append(f'{key}: summary value {sv:g} ({s_src}) differs from key figure '
+                                f'{fv:g} ({where}) by more than 5 %; summary value kept.')
+                continue
+        elif sv is not None and _differs(sv, fv):
+            warnings.append(f'{key}: unsourced summary value {sv:g} replaced by key figure {fv:g} ({where}).')
+        inputs[key] = fv
+        prov[key] = {'value': fv, 'source': item['source'], 'as_of': item['as_of'],
+                     'note': item.get('note', '')[:300]}
+
+    fb = figures.get('cash_benchmark')
+    if isinstance(fb, dict) and usable(fb.get('url'), fb.get('as_of'), 'cash_benchmark'):
+        sb = inputs.get('cash_benchmark') if isinstance(inputs.get('cash_benchmark'), dict) else {}
+        sr, s_url = metrics.num(sb.get('rate_pct')), _https(sb.get('url'))
+        fr = fb['rate_pct']
+        if sr is not None and s_url:
+            if _differs(sr, fr):
+                warnings.append(f'cash_benchmark: summary rate {sr:g}% ({sb.get("name") or "?"}, {s_url}) '
+                                f'differs from key figure {fr:g}% ({fb["name"] or "?"}, {fb["url"]}, '
+                                f'as of {fb["as_of"]}) by more than 5 %; summary benchmark kept.')
+            else:  # both sourced and they agree: record where the figure was verified
+                prov['cash_benchmark.rate_pct'] = {'value': sr, 'source': s_url,
+                                                   'as_of': fb['as_of'], 'note': str(sb.get('name') or '')}
+        else:
+            if sr is not None and _differs(sr, fr):
+                warnings.append(f'cash_benchmark: unsourced summary rate {sr:g}% replaced by key figure '
+                                f'{fr:g}% ({fb["name"] or "?"}, {fb["url"]}, as of {fb["as_of"]}).')
+            inputs['cash_benchmark'] = {k: fb[k] for k in ('name', 'rate_pct', 'url', 'conditions')}
+            prov['cash_benchmark.rate_pct'] = {'value': fr, 'source': fb['url'], 'as_of': fb['as_of'],
+                                               'note': fb['name']}
+
+    ft = figures.get('track_record')
+    if isinstance(ft, dict) and usable(ft.get('url'), ft.get('as_of'), 'track_record'):
+        st = inputs.get('track_record') if isinstance(inputs.get('track_record'), dict) else None
+        if st is not None and _https(st.get('url')):
+            for key in ('annualised_total_return_pct', 'max_drawdown_pct'):
+                a, b = metrics.num(st.get(key)), ft.get(key)
+                if a is not None and b is not None and _differs(a, b):
+                    warnings.append(f'track_record.{key}: summary {a:g} ({st.get("url")}) differs from '
+                                    f'key figure {b:g} ({ft["url"]}, as of {ft["as_of"]}) by more '
+                                    'than 5 %; summary record kept.')
+        else:
+            if st is not None and any(metrics.num(st.get(k)) is not None for k in TR_NUMERIC):
+                warnings.append(f'track_record: unsourced summary record replaced by key-figures '
+                                f'record {ft["name"]} ({ft["url"]}, as of {ft["as_of"]}).')
+            inputs['track_record'] = {k: x for k, x in ft.items() if k != 'as_of'}
+            prov['track_record'] = {'value': f'{ft["name"]} {ft["start"]} to {ft["end"]}'.strip(),
+                                    'source': ft['url'], 'as_of': ft['as_of'], 'note': ''}
+    if prov:
+        inputs['_provenance'] = prov
+    return inputs, warnings
+
+
+def figures_for_prompt(figures, limit=FIGURES_PROMPT_LIMIT):
+    """Compact JSON of the parsed key figures for the summary prompt (about `limit` chars)."""
+    if not figures:
+        return ''
+    view = {'fields': {k: dict(v) for k, v in (figures.get('fields') or {}).items()},
+            'cash_benchmark': figures.get('cash_benchmark'),
+            'track_record': figures.get('track_record'),
+            'discrepancies': list(figures.get('discrepancies') or [])}
+    dump = lambda: json.dumps(view, separators=(',', ':'), ensure_ascii=False)
+    for item in view['fields'].values():
+        item['note'] = item.get('note', '')[:240]
+    text = dump()
+    while len(text) > limit and view['discrepancies']:
+        view['discrepancies'].pop()
+        text = dump()
+    if len(text) > limit:
+        for item in view['fields'].values():
+            item.pop('note', None)
+        text = dump()
+    return text
+
+
+SUMMARY_SCHEMA = """{
+ "title": "",
+ "one_liner": "one sentence: what it is and what it pays",
+ "verdict": "pursue|pilot|watch|avoid",
+ "verdict_reason": "2-3 sentences",
+ "income": {"frequency": "", "expected_range": "realistic net range, e.g. 0.4-0.8% per month",
+            "annualised": "", "example": "worked example on a stated capital amount",
+            "reliability": "how stable the payments are"},
+ "capital_required": "", "time_commitment": "", "complexity": "low|medium|high",
+ "risk_rating": 1-5, "risk_summary": "", "worst_case": "a realistic bad year in numbers",
+ "how_it_works": ["..."], "key_risks": ["..."], "evidence_highlights": ["..."],
+ "getting_started": ["ordered steps"], "kill_criteria": ["..."],
+ "tax_notes": "", "suitable_for": "", "open_questions": ["..."],
+ "confidence": "low|medium|high",
+ "sources": [{"title": "", "url": "https://..."}],
+ "metrics_inputs": {
+  "price": "number, currency units per unit (dollars, NOT cents) or null",
+  "capital": "number, example capital, default 100000",
+  "income_per_unit_trailing_12m": "number, dollars per unit paid in the last 12 months or null",
+  "income_per_unit_run_rate_annual": "number, dollars per unit per year at the current payout rate or null",
+  "payments_per_year": "number, e.g. 12 or 4",
+  "gross_cash_yield_pct": "number, % per YEAR before tax, only when there is no unit price (e.g. 8 for a credit fund, 14.4 for 1.2% per month of option premium), else null",
+  "round_trip_cost_pct": "number, % of capital to buy and sell once (brokerage + spreads)",
+  "holding_years": "number, assumed holding period, default 1",
+  "franking_company_tax_rate_pct": "number, e.g. 30, or 0 if unfranked",
+  "franked_share_pct": "number, 0-100",
+  "payoff_type": "linear|short_option",
+  "input_sources": {"field name": "https://... primary source of a figure above, only when the notes cite one for it"},
+  "cash_benchmark": {"name": "", "rate_pct": "number, % per year", "url": "https://...", "conditions": "must be an ongoing, unconditional rate"},
+  "stress_scenarios": [{"name": "", "capital_change_pct": "number, e.g. -20", "income_change_pct": "number, e.g. -30"}],
+  "track_record": {"name": "proxy index/ETF/fund closest to the idea", "url": "https://...",
+   "kind": "live|backtest|mixed", "currency": "e.g. USD", "start": "YYYY-MM", "end": "YYYY-MM",
+   "annualised_total_return_pct": "number, after fund fees, before investor tax, or null",
+   "annualised_volatility_pct": "number or null", "max_drawdown_pct": "number, negative, e.g. -28.9, or null",
+   "longest_drawdown_months": "number or null", "worst_calendar_year_pct": "number or null",
+   "same_period_cash_return_pct": "number, % per year T-bill/cash in the record's currency over the SAME window, or null",
+   "sharpe_published": "number or null", "sortino_published": "number or null", "fees_included": true}
+ }
+}"""
+
+
+def summary_prompt(idea, notes, figures=None):
+    """Returns (extra_instructions, data). The task and schema go in the system
+    instructions and the notes are passed as delimited data: putting the idea brief and
+    the summary task in one user message tripped the provider's prompt filter (HTTP 400,
+    ContentFiltered) in production on 2026-12-12. Parsed key figures (the "figures"
+    stage) go in their own <key_figures> block; the JSON is removed from that note's
+    prose so it is not sent twice."""
+    key_figures = figures_for_prompt(figures)
+    task = (
+        'Task: produce the executive summary of a completed research file on one income idea. '
+        'Be decisive and honest. Use only figures found in the research notes.\n'
+        'Rules for metrics_inputs: copy numbers from the notes; use null when a number is '
+        'unknown and never estimate; percentages are percentage points (5.5 means 5.5%); '
+        'per-unit amounts are in dollars, not cents. Choose ONE ongoing, unconditional cash '
+        'benchmark available to an investor in the stated jurisdiction (no intro or bonus '
+        'rates) and use the same benchmark in verdict_reason. Software computes the after-tax '
+        'figures from these inputs.\n'
+        'Rules for track_record: copy ONE proxy record from the notes, the one closest to the '
+        'proposed implementation; every figure must come from the same window (never mix '
+        'periods); same_period_cash_return_pct is cash/T-bills over that window in the '
+        "record's currency, not today's rate (put-write and buy-write index returns already "
+        'include collateral interest); null when unknown, never estimate; set track_record '
+        'to null if the notes name no record.\n'
+        + ('Rules for key_figures: <key_figures> holds figures verified with a primary source '
+           'and a date. Copy metrics_inputs (price, income per unit, payments, costs, '
+           'cash_benchmark, track_record) from key_figures first; a figure there with a source '
+           'is not "unknown", so do not list it as an open question. A declared payout whose '
+           'ex-date has passed counts toward the trailing 12 months. Key figures replace any '
+           '"illustrative", "assumed" or remembered rates in the research notes, and '
+           'verdict_reason must use the sourced cash benchmark from key_figures when there is '
+           'one. Give input_sources only for figures you took from elsewhere with their own '
+           'primary source.\n' if key_figures else '')
+        + 'Judge the verdict on after-tax income (including any franking credits) compared with '
+        "that cash benchmark after tax at the investor's marginal rate, on the after-tax excess "
+        'total return over same-period cash and the maximum drawdown it must repay, and on '
+        'capital risk; never compare pre-tax income with cash. Set confidence to "high" only if no open '
+        'question bears on the income or downside figures.\n'
+        + ("This idea is the investor's LOW-RISK BASELINE (insured bank deposits). Judge it on "
+           'its own merits as the safe reference: compare the best term rate with the best '
+           'ongoing at-call savings rate for the lock-in, state the Financial Claims Scheme '
+           'limit, and give "pursue" or "pilot" when it is a sound safe home for capital; do '
+           'not mark it "avoid" merely because it does not beat cash, since it is the cash '
+           'alternative.\n' if idea.get('origin') == 'baseline' else '')
+        + 'Output a single JSON object with this structure:\n' + SUMMARY_SCHEMA
+    )
+    def body(n):
+        text = n['body']
+        if n['step'] == 'figures' and key_figures:
+            text = _JSON_BLOCK.sub('[key figures JSON: see <key_figures>]', text)
+        return text[:9000]
+
+    data = (
+        '<idea>\n' + idea_brief(idea) + '\n</idea>\n\n'
+        + ('<key_figures>\n' + key_figures + '\n</key_figures>\n\n' if key_figures else '')
+        + '<research_notes>\n'
+        + '\n\n'.join(f'## Stage: {n["step"]}\n{body(n)}' for n in notes)
+        + '\n</research_notes>'
+    )
+    return task, data
+
+
+VERDICTS = {'pursue', 'pilot', 'watch', 'avoid'}
+
+
+def parse_summary(text, fallback_sources, profile=None, idea=None, figures=None):
+    data = extract_json(text)
+    if str(data.get('verdict', '')).lower() not in VERDICTS:
+        data['verdict'] = 'watch'
+    data['verdict'] = str(data['verdict']).lower()
+    try:
+        data['risk_rating'] = max(1, min(5, int(data.get('risk_rating', 3))))
+    except (TypeError, ValueError):
+        data['risk_rating'] = 3
+    if not isinstance(data.get('income'), dict):
+        data['income'] = {}
+    for key in ('how_it_works', 'key_risks', 'evidence_highlights', 'getting_started',
+                'kill_criteria', 'open_questions'):
+        value = data.get(key)
+        data[key] = [str(v) for v in value] if isinstance(value, list) else []
+    data['sources'] = clean_sources(list(data.get('sources') or []) + fallback_sources, 40)
+    for key in ('one_liner', 'verdict_reason', 'risk_summary', 'worst_case'):
+        if not isinstance(data.get(key), str) or not data[key].strip():
+            data[key] = 'Not stated'
+    inputs = data.get('metrics_inputs')
+    extra = []
+    if figures:
+        inputs, extra = merge_figures(inputs, figures)
+        data['metrics_inputs'] = inputs
+        data['key_figures'] = figures  # raw parsed figures, for auditing the merge
+    elif not isinstance(inputs, dict):
+        data['metrics_inputs'] = {}
+    data['metrics'] = metrics.compute(inputs, profile, data, idea, extra)
+    return data
+
+
+def report_markdown(idea, report, notes):
+    r, inc = report, report.get('income', {})
+    out = [
+        f'# {idea["title"]}',
+        '',
+        f'> {r.get("one_liner", "")}',
+        '',
+        f'**Verdict:** {r["verdict"].upper()} — {r.get("verdict_reason", "")}',
+        '',
+        f'**Risk:** {r["risk_rating"]}/5 · **Confidence:** {r.get("confidence", "?")} · '
+        f'**Complexity:** {r.get("complexity", "?")}',
+        '',
+        '## Income',
+    ]
+    for label, key in (('Frequency', 'frequency'), ('Expected', 'expected_range'),
+                       ('Annualised', 'annualised'), ('Example', 'example'),
+                       ('Reliability', 'reliability')):
+        if inc.get(key):
+            out.append(f'- **{label}:** {inc[key]}')
+    if isinstance(r.get('metrics'), dict):
+        out += [''] + metrics.markdown_lines(r['metrics'])
+    out += ['', f'**Capital:** {r.get("capital_required", "")}',
+            f'**Time:** {r.get("time_commitment", "")}', '',
+            '## Risk', r.get('risk_summary', ''), '', f'**Worst case:** {r.get("worst_case", "")}']
+    for title, key in (('How it works', 'how_it_works'), ('Key risks', 'key_risks'),
+                       ('Evidence', 'evidence_highlights'), ('Getting started', 'getting_started'),
+                       ('Kill criteria', 'kill_criteria'), ('Open questions', 'open_questions')):
+        if r.get(key):
+            out += ['', f'## {title}'] + [f'- {v}' for v in r[key]]
+    if r.get('tax_notes'):
+        out += ['', '## Tax', r['tax_notes']]
+    out += ['', '## Sources'] + [f'- [{s["title"]}]({s["url"]})' for s in r.get('sources', [])]
+    out += ['', '---', '', '# Research notes']
+    for note in notes:
+        out += ['', note['body']]
+    out += ['', '_Research output, not personal financial advice._', '']
+    return '\n'.join(out)

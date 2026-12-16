@@ -1,0 +1,1182 @@
+"""Self-improvement supervisor for Income Desk.
+
+Runs the research worker and dashboard as child processes and, between research runs,
+drives improvement cycles with the Codex CLI:
+
+  evaluate & plan → independent critique → implement (adjusted plan) + tests
+  → automatic verification → deploy (commit, tag, push, restart)
+  → release review of the first idea researched on the new version → keep | rollback
+
+Only one improvement is ever awaiting review; the next cycle starts after the decision.
+
+Before every cycle a health check asks whether the last cycle and the latest research run
+worked. A new problem triggers a repair cycle (fixed once; a failed repair is escalated
+to the owner). Verification failures get one implementer fix pass; usage limits and
+timeouts pause and resume the cycle; a post-deploy smoke test rolls back a broken
+release immediately.
+This package is protected: improvement agents may not modify it.
+"""
+
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import random
+import re
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from urllib import request
+from urllib.error import URLError
+
+from selfimprove import guard, scorecard
+from selfimprove.guard import backend_is_codex, path_allowed  # protected rules
+
+ROOT = Path(__file__).resolve().parents[1]
+DATA = ROOT / 'data'
+DB_PATH = DATA / 'agent.sqlite3'
+CYCLES = DATA / 'cycles'
+WORKTREES = ROOT / '.worktrees'
+PROMPTS = Path(__file__).parent / 'prompts'
+VERSION_FILE = ROOT / 'src' / 'income_agent' / '__init__.py'
+
+SETTINGS = dict(
+    max_cycles_per_day=int(os.environ.get('IMPROVER_MAX_CYCLES_PER_DAY', 10)),
+    min_minutes_between_cycles=int(os.environ.get('IMPROVER_MIN_MINUTES', 60)),
+    review_timeout_hours=float(os.environ.get('IMPROVER_REVIEW_TIMEOUT_HOURS', 8)),
+    poll_seconds=30,
+    github_remote='origin',
+)
+UPDATE_STATE = DATA / 'supervisor_update.json'  # read by the protected launcher
+TIMEOUTS = {'plan': 2700, 'critique': 2100, 'implement': 3600, 'fix': 2400, 'review': 2100, 'judge': 1500}
+# Held-out benchmark (see docs/self-improvement-practices.md).
+GOLDEN = DATA / 'eval' / 'golden.json'  # outside worktrees and git: cycles cannot see or edit it
+DEFAULT_GOLDEN = [61, 54, 62, 13, 55, 8]
+BENCH_TOLERANCE = 5.0     # composite points a candidate may lose before it is rejected
+SUSPICIOUS_JUMP = 15.0    # a bigger gain is flagged for the reviewer to scrutinise
+BENCH_TIMEOUT = 5400
+# Failures worth waiting out and resuming rather than repairing.
+TRANSIENT = re.compile(r'hit your .*limit|usage limit|rate.?limit|overloaded|\b529\b|timed out|'
+                       r'connection (reset|refused|error)|network', re.I)
+TRANSIENT_RETRY_MINUTES = 30
+REPAIR_GAP_MINUTES = 15
+SMOKE_SECONDS = 180
+
+
+IMPROVE_MODE = """MODE: improvement. First read {cycle_dir}/health.md. If it lists problems
+(a failed cycle, failed/blocked/stuck research tasks, a stale worker, crashes), the
+improvement you choose MUST fix the most serious one's root cause; only when it reports
+no problems are you free to pick the most valuable research or analysis improvement."""
+REPAIR_MODE = """MODE: repair. The supervisor's health check found that something did not work:
+{trigger}. Read {cycle_dir}/health.md and the files it points to (earlier cycle folders
+under data/cycles/, data/worker.log, the run and history files). Find the root cause and
+plan the smallest change that fixes it and keeps it fixed (add a regression test). If the
+failed item was an improvement cycle whose plan was sound, deliver that improvement
+properly this time and avoid the mistake that made it fail."""
+
+
+class VerifyError(RuntimeError):
+    """The implementation broke a deploy rule; the implementer gets one chance to fix it."""
+
+IMPROVEMENTS_SCHEMA = """
+    CREATE TABLE IF NOT EXISTS improvements (
+        id INTEGER PRIMARY KEY, version TEXT NOT NULL DEFAULT '', base_version TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL, step TEXT NOT NULL DEFAULT '', headline TEXT NOT NULL DEFAULT '',
+        summary TEXT NOT NULL DEFAULT '', changes TEXT NOT NULL DEFAULT '[]',
+        expected_effect TEXT NOT NULL DEFAULT '', evaluated_idea_id INTEGER, review_idea_id INTEGER,
+        plan TEXT NOT NULL DEFAULT '', critique TEXT NOT NULL DEFAULT '', final_plan TEXT NOT NULL DEFAULT '',
+        review TEXT NOT NULL DEFAULT '', decision TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
+        commit_sha TEXT NOT NULL DEFAULT '', started_at REAL NOT NULL, deployed_at REAL,
+        reviewed_at REAL, updated_at REAL NOT NULL, kind TEXT NOT NULL DEFAULT 'improve',
+        trigger TEXT NOT NULL DEFAULT '', retry_after REAL);
+"""
+
+
+IMPROVEMENTS_COLUMNS = (('kind', "TEXT NOT NULL DEFAULT 'improve'"), ('trigger', "TEXT NOT NULL DEFAULT ''"),
+                        ('retry_after', 'REAL'))
+
+
+def migrate_improvements(db):
+    """Add columns introduced after the table was first created (keep identical in both files)."""
+    have = {r[1] for r in db.execute('PRAGMA table_info(improvements)')}
+    for name, decl in IMPROVEMENTS_COLUMNS:
+        if name not in have:
+            try:
+                db.execute(f'ALTER TABLE improvements ADD COLUMN {name} {decl}')
+            except sqlite3.OperationalError:
+                pass  # added concurrently by the other process
+    db.commit()
+
+
+def log(message):
+    print(f'[{datetime.now().isoformat(timespec="seconds")}] {message}', flush=True)
+
+
+def db_connect():
+    db = sqlite3.connect(DB_PATH, timeout=30)
+    db.row_factory = sqlite3.Row
+    db.executescript(IMPROVEMENTS_SCHEMA)
+    migrate_improvements(db)
+    return db
+
+
+def record_event(db, kind, message):
+    try:
+        db.execute('INSERT INTO events(idea_id,task_id,kind,message,at) VALUES(NULL,NULL,?,?,?)',
+                   (kind, message[:1000], time.time()))
+        db.commit()
+    except sqlite3.OperationalError:
+        pass  # events table not created yet (worker never ran)
+
+
+def update(db, imp_id, **fields):
+    fields['updated_at'] = time.time()
+    cols = ','.join(f'{k}=?' for k in fields)
+    db.execute(f'UPDATE improvements SET {cols} WHERE id=?', (*fields.values(), imp_id))
+    db.commit()
+
+
+def keychain(account):
+    """Telegram credentials: Income Desk's own bot (Keychain income-desk.telegram, or the
+    service in TELEGRAM_KEYCHAIN_SERVICE). Kept separate from income_agent.notify
+    on purpose: improvement cycles may edit the agent, never the supervisor's alerts."""
+    forced = os.environ.get('TELEGRAM_KEYCHAIN_SERVICE', '').strip()
+    for service in [forced or 'income-desk.telegram']:
+        try:
+            result = subprocess.run(['security', 'find-generic-password', '-s', service, '-a', 'bot_token', '-w'],
+                                    capture_output=True, text=True, timeout=10)
+            if result.returncode or not result.stdout.strip():
+                continue
+            if account != 'bot_token':
+                result = subprocess.run(['security', 'find-generic-password', '-s', service, '-a', account,
+                                         '-w'], capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        return result.stdout.strip() if result.returncode == 0 else ''
+    return ''
+
+
+def telegram(text):
+    token = os.environ.get('TELEGRAM_BOT_TOKEN', '') or keychain('bot_token')
+    chat = os.environ.get('TELEGRAM_CHAT_ID', '') or keychain('chat_id')
+    if not token or not chat:
+        return
+    req = request.Request(f'https://api.telegram.org/bot{token}/sendMessage',
+                          data=json.dumps({'chat_id': chat, 'text': text[:4000]}).encode(),
+                          headers={'Content-Type': 'application/json'})
+    try:
+        request.urlopen(req, timeout=20).close()
+    except (URLError, OSError):
+        log('Telegram send failed')
+
+
+def parse_porcelain_z(raw):
+    """Paths from `git status --porcelain -z` output (never strip it: the status
+    column can start with a space). Renames list the new path first, then the old."""
+    paths, fields, i = [], raw.split('\0'), 0
+    while i < len(fields):
+        entry = fields[i]
+        i += 1
+        if len(entry) < 4:
+            continue
+        paths.append(entry[3:])
+        if entry[0] in 'RC':
+            paths.append(fields[i])
+            i += 1
+    return paths
+
+
+def changed_paths(cwd):
+    result = subprocess.run(['git', 'status', '--porcelain', '-z', '--untracked-files=all'],
+                            cwd=cwd, capture_output=True, text=True, check=True)
+    return parse_porcelain_z(result.stdout)
+
+
+def git(*args, cwd=ROOT, check=True):
+    result = subprocess.run(['git', *args], cwd=cwd, capture_output=True, text=True)
+    if check and result.returncode:
+        raise RuntimeError(f'git {" ".join(args)}: {result.stderr.strip()[:400]}')
+    return result.stdout.strip()
+
+
+def current_version(path=VERSION_FILE):
+    match = re.search(r"__version__\s*=\s*'([0-9]+\.[0-9]+\.[0-9]+)'", path.read_text())
+    if not match:
+        raise RuntimeError('Cannot read __version__')
+    return match.group(1)
+
+
+def next_version(db):
+    versions = [current_version()] + [r[0] for r in db.execute(
+        "SELECT version FROM improvements WHERE version!=''")]
+    versions += git('tag', '--list', 'v*').split()
+    best = max(tuple(int(x) for x in v.lstrip('v').split('.')[:3])
+               for v in versions if re.fullmatch(r'v?\d+\.\d+\.\d+', v))
+    return f'{best[0]}.{best[1] + 1}.0'
+
+
+# ---------------------------------------------------------------------------- children
+class Children:
+    """Worker and dashboard processes, restarted on deploy/rollback or crash."""
+
+    def __init__(self):
+        self.procs = {}
+        self.crashes = []
+
+    def start(self, name):
+        logf = open(DATA / f'{name}.log', 'a')
+        self.procs[name] = subprocess.Popen([str(ROOT / 'agent'), name], cwd=ROOT,
+                                            stdout=logf, stderr=subprocess.STDOUT)
+        log(f'started {name} (pid {self.procs[name].pid})')
+
+    def stop(self, name, grace=600):
+        proc = self.procs.get(name)
+        if not proc or proc.poll() is not None:
+            return
+        proc.send_signal(signal.SIGTERM)
+        try:
+            proc.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+    def restart_all(self):
+        self.stop('dashboard', grace=10)
+        self.stop('worker')
+        self.start('worker')
+        self.start('dashboard')
+
+    def ensure(self):
+        for name in ('worker', 'dashboard'):
+            proc = self.procs.get(name)
+            if proc is None:
+                self.start(name)
+            elif proc.poll() is not None:
+                if proc.returncode != 0:  # a clean exit (e.g. stopped by hand) is not a crash
+                    self.crashes.append((name, time.time(), proc.returncode))
+                log(f'{name} exited with {proc.returncode}; restarting')
+                time.sleep(5)
+                self.start(name)
+
+    def crashes_since(self, ts):
+        return [c for c in self.crashes if c[1] >= ts]
+
+    def shutdown(self):
+        self.stop('dashboard', grace=10)
+        self.stop('worker', grace=120)
+
+
+# ---------------------------------------------------------------------------- context
+def idea_run_markdown(db, idea_id):
+    idea = db.execute('SELECT * FROM ideas WHERE id=?', (idea_id,)).fetchone()
+    if not idea:
+        return 'Idea not found.'
+    report = json.loads(idea['report']) if idea['report'] else {}
+    notes = db.execute('SELECT step,body,sources,mode,created_at FROM notes WHERE idea_id=? ORDER BY id',
+                       (idea_id,)).fetchall()
+    tasks = db.execute("""SELECT kind,title,status,attempts,error,created_at,updated_at FROM tasks
+                       WHERE idea_id=? ORDER BY id""", (idea_id,)).fetchall()
+    events = db.execute('SELECT kind,message,at FROM events WHERE idea_id=? ORDER BY id', (idea_id,)).fetchall()
+    out = [f'# Research run: {idea["title"]} (idea {idea_id})',
+           f'Agent version: started {idea["started_version"]}, completed {idea["completed_version"]}',
+           f'Category: {idea["category"]} · Frequency: {idea["frequency"]} · Score: {idea["score"]}',
+           f'Discovery summary: {idea["summary"]}', '',
+           '## Executive summary (JSON)', '```json', json.dumps(report, indent=2), '```', '',
+           '## Tasks']
+    for t in tasks:
+        out.append(f'- {t["kind"]}: {t["status"]}, attempts {t["attempts"]}, '
+                   f'{round(t["updated_at"] - t["created_at"])} s queued→done'
+                   + (f', error: {t["error"]}' if t['error'] else ''))
+    out += ['', '## Events'] + [f'- {e["kind"]}: {e["message"]}' for e in events]
+    for n in notes:
+        out += ['', f'## Stage notes: {n["step"]} ({n["mode"]}, {len(json.loads(n["sources"]))} sources)',
+                n['body']]
+    return '\n'.join(out)
+
+
+class BenchRegression(RuntimeError):
+    """The candidate scored worse than the live version on the held-out benchmark."""
+
+
+def golden_ids():
+    try:
+        ids = json.loads(GOLDEN.read_text())['ids']
+    except (OSError, ValueError, KeyError):
+        GOLDEN.parent.mkdir(parents=True, exist_ok=True)
+        GOLDEN.write_text(json.dumps({'ids': DEFAULT_GOLDEN, 'note': 'Reference ideas for the held-out '
+                                      'quality check. Owner-maintained; refresh every few months.'}, indent=1))
+        ids = DEFAULT_GOLDEN
+    return [int(i) for i in ids]
+
+
+def run_bench(tree, ids, out):
+    """Run the protected benchmark (live copy) against the agent code in `tree`."""
+    env = os.environ.copy()
+    env['PYTHONPATH'] = str(ROOT)  # the runner itself; income_agent comes from --src
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.unlink(missing_ok=True)
+    cmd = [sys.executable, '-m', 'selfimprove.bench', '--src', str(Path(tree) / 'src'),
+           '--config', str(Path(tree) / 'config' / 'agent.toml'), '--db', str(DB_PATH),
+           '--ids', ','.join(str(i) for i in ids), '--out', str(out)]
+    try:
+        result = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, timeout=BENCH_TIMEOUT)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f'quality check timed out after {BENCH_TIMEOUT // 60} min') from exc
+    data = json.loads(out.read_text()) if out.exists() else {}
+    if 'crash' in data or result.returncode or not data:
+        raise RuntimeError('quality check could not run the summary stage: '
+                           + (data.get('crash') or result.stderr or 'no output')[-600:])
+    return {int(k): v for k, v in data.items()}
+
+
+def quality_evidence(db, imp, cycle_dir):
+    """Held-out benchmark result and live scorecard means for the release reviewer."""
+    out = ['## Quality evidence']
+    bench = cycle_dir / 'bench.md'
+    if bench.exists():
+        out.append(bench.read_text()[:4000])
+    try:
+        for version in (imp['base_version'], imp['version']):
+            rows = db.execute("SELECT composite FROM quality_scores WHERE source='live' AND version=?",
+                              (version,)).fetchall()
+            if rows:
+                out.append(f'Live scorecard v{version}: mean {round(sum(r[0] for r in rows) / len(rows), 1)} '
+                           f'over {len(rows)} researched idea(s)')
+    except sqlite3.OperationalError:
+        pass
+    return '\n\n'.join(out)
+
+
+def lessons_markdown(rows):
+    """What did not work, so the planner does not try it again without addressing why."""
+    bad = [r for r in rows if r['status'] in ('rolled_back', 'rejected')
+           or (r['status'] == 'failed' and r['error'] and not TRANSIENT.search(r['error']))]
+    if not bad:
+        return ''
+    out = ['## Lessons learned (do not repeat these without addressing the reason)']
+    for r in bad[-15:]:
+        reason = (r['review'] or r['error'] or '').strip().splitlines()
+        out.append(f'- Cycle {r["id"]} ({r["status"]}): {r["headline"] or "no headline"}: '
+                   f'{(reason[-1] if reason else "no reason recorded")[:300]}')
+    return '\n'.join(out)
+
+
+def weekly_digest(db, now):
+    since = now - 7 * 24 * 3600
+    rows = db.execute('SELECT * FROM improvements WHERE updated_at>=? ORDER BY id', (since,)).fetchall()
+    counts = {}
+    for r in rows:
+        counts[r['status']] = counts.get(r['status'], 0) + 1
+    lines = ['Income Desk self-improvement · weekly summary', '',
+             'Cycles: ' + (', '.join(f'{n} {s}' for s, n in sorted(counts.items())) or 'none')]
+    shipped = [r for r in rows if r['version'] and r['status'] in ('kept', 'deployed', 'rolled_back')]
+    for r in shipped:
+        lines.append(f'• v{r["version"]} {r["status"]}: {r["headline"]}')
+    try:
+        trend = db.execute("""SELECT version, round(avg(composite),1), count(*) FROM quality_scores
+            WHERE source='live' AND at>=? GROUP BY version ORDER BY max(at)""", (since - 7 * 24 * 3600,)).fetchall()
+        if trend:
+            lines += ['', 'Research quality (live scorecard, 0-100):']
+            lines += [f'• v{v}: {m} over {n} idea(s)' for v, m, n in trend]
+    except sqlite3.OperationalError:
+        pass
+    flagged = [r for r in rows if 'SUSPICIOUS' in (r['review'] or '') + (r['summary'] or '')]
+    if flagged:
+        lines.append(f'Flagged for a closer look: {len(flagged)} cycle(s) with a suspicious score jump')
+    lines += ['', 'Details: dashboard → Improvements; method: docs/self-improvement-practices.md']
+    return '\n'.join(lines)
+
+
+def history_markdown(db):
+    rows = db.execute('SELECT * FROM improvements ORDER BY id').fetchall()
+    if not rows:
+        return '# Improvement history\n\nNo earlier cycles.'
+    out = ['# Improvement history']
+    lessons = lessons_markdown(rows)
+    if lessons:
+        out += ['', lessons]
+    for r in rows:
+        out += ['', f'## Cycle {r["id"]} · v{r["version"] or "-"} · {r["status"]}',
+                f'Headline: {r["headline"] or "-"}', f'Changes: {", ".join(json.loads(r["changes"]))}',
+                f'Expected effect: {r["expected_effect"]}', f'Error: {r["error"]}' if r['error'] else '',
+                f'Review decision: {r["decision"]}', (r['review'] or '')[-1500:]]
+    return '\n'.join(out)
+
+
+def health_report(db, crashes=(), now=None):
+    """Did the last improvement cycle and the agent's recent research run work?
+
+    Returns (problems, markdown). Each problem is (signature, description); a signature
+    is repaired at most once (improvements.trigger)."""
+    now = now or time.time()
+    problems = []
+    last = db.execute('SELECT * FROM improvements ORDER BY id DESC LIMIT 1').fetchone()
+    if last and last['status'] == 'failed':
+        cycle_dir = CYCLES / f'{last["id"]:04d}'
+        files = sorted(p.name for p in cycle_dir.glob('*')) if cycle_dir.exists() else []
+        problems.append((f'cycle:{last["id"]}',
+                         f'Improvement cycle {last["id"]} ({last["kind"]}) failed: {last["error"]}\n'
+                         f'  Its files are in {cycle_dir} ({", ".join(files) or "none"}).'))
+    since = now - 24 * 3600
+    try:
+        tasks = db.execute("""SELECT id,kind,title,status,attempts,error,idea_id,lease_until FROM tasks
+            WHERE (status IN ('failed','blocked') AND updated_at>=?)
+               OR (status='running' AND lease_until<?) ORDER BY id""", (since, now - 600)).fetchall()
+        heartbeat = db.execute("SELECT value FROM controls WHERE key='heartbeat'").fetchone()
+        paused = db.execute("SELECT value FROM controls WHERE key='paused'").fetchone()
+    except sqlite3.OperationalError:
+        tasks, heartbeat, paused = [], None, None
+    for t in tasks:
+        what = 'stuck past its lease' if t['status'] == 'running' else t['status']
+        problems.append((f'task:{t["id"]}:{t["status"]}',
+                         f'Research task {t["id"]} "{t["title"]}" (idea {t["idea_id"]}) is {what} after '
+                         f'{t["attempts"]} attempt(s): {t["error"] or "no error recorded"}'))
+    if heartbeat and (not paused or paused[0] != 'true') and now - float(heartbeat[0]) > 1800:
+        problems.append(('worker:stale', f'The worker heartbeat is {round((now - float(heartbeat[0])) / 60)} '
+                         'minutes old: the research worker is not running its loop.'))
+    for name, at, code in crashes:
+        if at >= since:
+            problems.append((f'crash:{name}:{int(at)}', f'The {name} process exited with code {code} at '
+                             f'{datetime.fromtimestamp(at).isoformat(timespec="seconds")}; see data/{name}.log.'))
+    out = ['# Health check', '',
+           'Checked before this cycle: the last improvement cycle, research tasks of the last 24 h, '
+           'the worker heartbeat and process crashes.', '']
+    out += [f'- **{sig}** — {text}' for sig, text in problems] or ['No problems found: the last cycle and '
+                                                                 'the latest research run worked.']
+    for name in ('worker', 'dashboard'):
+        logf = DATA / f'{name}.log'
+        if logf.exists():
+            tail = logf.read_text(errors='replace').splitlines()[-40:]
+            if any('Traceback' in line or 'Error' in line for line in tail):
+                out += ['', f'## Last lines of data/{name}.log', '```', *tail, '```']
+    return problems, '\n'.join(out)
+
+
+# ---------------------------------------------------------------------------- codex
+def render(name, **values):
+    common = (PROMPTS / 'common.md').read_text().format(root=ROOT)
+    return (PROMPTS / f'{name}.md').read_text().format(common=common, **values)
+
+
+# Critic, release reviewer and benchmark judge use Claude, a different model family from
+# the Codex planner/implementer, because LLM judges favour their own generations.
+JUDGE_ROLES = {'critique', 'review', 'judge'}
+USAGE_LIMIT = re.compile(r"hit your .*limit|usage limit|rate.?limit|out of (credits|extra usage)|quota", re.I)
+CLAUDE_PAUSE_MINUTES = 60
+FALLBACK = {'claude_blocked_until': 0.0}
+SAME_FAMILY_NOTE = '_Same-family judge: Claude was unavailable, so Codex judged Codex\'s work._'
+
+
+def claude_reset_time(message, now=None):
+    """Parse 'resets 12:20pm' from a Claude usage-limit message (local time); else +60 min."""
+    now = now or time.time()
+    match = re.search(r'resets\s+(\d{1,2})(?::(\d{2}))?\s*([ap]m)', message, re.I)
+    if not match:
+        return now + CLAUDE_PAUSE_MINUTES * 60
+    hour = int(match.group(1)) % 12 + (12 if match.group(3).lower() == 'pm' else 0)
+    base = datetime.fromtimestamp(now)
+    reset = base.replace(hour=hour, minute=int(match.group(2) or 0), second=0, microsecond=0).timestamp()
+    if reset <= now:
+        reset += 24 * 3600
+    return reset + 120
+
+
+def run_agent(role, prompt, cwd, tools, cycle_dir, edit_root=None):
+    """Codex plans and implements; Claude judges (critique, review, benchmark judge)."""
+    if role in JUDGE_ROLES and shutil.which('claude') and time.time() >= FALLBACK['claude_blocked_until']:
+        try:
+            return run_claude(role, prompt, cwd, cycle_dir)
+        except RuntimeError as exc:
+            if USAGE_LIMIT.search(str(exc)):
+                FALLBACK['claude_blocked_until'] = claude_reset_time(str(exc))
+                log(f'Claude usage limit; Codex judges until '
+                    f'{datetime.fromtimestamp(FALLBACK["claude_blocked_until"]).strftime("%H:%M")}')
+            else:
+                log(f'claude {role} failed ({str(exc)[:200]}); using Codex')
+    if not shutil.which('codex'):
+        raise RuntimeError(f'{role} agent failed: Codex CLI is not installed or not on PATH')
+    text = run_codex(role, prompt, cwd, cycle_dir, edit_root)
+    if role in JUDGE_ROLES:
+        text = f'{SAME_FAMILY_NOTE}\n\n{text}'
+        if cycle_dir:
+            (cycle_dir / f'{role}.md').write_text(text)
+    return text
+
+
+def run_claude(role, prompt, cwd, cycle_dir):
+    """Read-only judge run through headless Claude Code."""
+    allowed = [f'Read(/{ROOT}/**)', 'Glob', 'Grep', 'WebSearch', 'WebFetch',
+               'Bash(git log:*)', 'Bash(git show:*)', 'Bash(git diff:*)']
+    cmd = ['claude', '-p', '--output-format', 'json', '--allowedTools', *allowed,
+           '--disallowedTools', 'Edit', 'Write', 'Bash(git push:*)', 'Bash(rm:*)', 'Bash(curl:*)']
+    log(f'claude {role} started')
+    try:
+        result = subprocess.run(cmd, input=prompt, cwd=cwd, capture_output=True, text=True,
+                                timeout=TIMEOUTS[role])
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f'{role} agent (claude) timed out after {TIMEOUTS[role] // 60} min') from exc
+    if cycle_dir:
+        (cycle_dir / f'{role}.claude.json').write_text(result.stdout or result.stderr)
+    try:
+        data = json.loads(result.stdout)
+    except ValueError as exc:
+        raise RuntimeError(f'{role} agent (claude) returned no JSON: {(result.stderr or result.stdout).strip()[:300]}') from exc
+    text = str(data.get('result', '')).strip()
+    if data.get('is_error') or not text:
+        raise RuntimeError(f'{role} agent (claude) failed: {text[:300] or data.get("subtype")}')
+    text = f'_Judged by Claude, independent of the Codex implementer._\n\n{text}'
+    if cycle_dir:
+        (cycle_dir / f'{role}.md').write_text(text)
+    log(f'claude {role} finished')
+    return text
+
+
+CODEX_RULES = """
+
+(Run by Codex.) Read only inside {root}; write only inside {write}; run only `make test`,
+`make check`, unit tests, `git diff` and `git status`; never commit, push, delete
+outside the worktree, or read secrets (Keychain, ~/.ssh, ~/.codex, .env files).
+Your sandbox has no network for shell commands, so the dashboard socket test is skipped;
+the supervisor re-runs the full test suite before deploying."""
+
+
+def run_codex(role, prompt, cwd, cycle_dir, edit_root=None):
+    out_file = cycle_dir / f'{role}.codex.md'
+    if out_file.exists():
+        out_file.unlink()
+    write = edit_root or 'nowhere (read-only role)'
+    cmd = ['codex', 'exec', '--ephemeral', '--ignore-user-config', '--skip-git-repo-check',
+           '--color', 'never']
+    model = os.environ.get('CODEX_MODEL', '').strip()
+    if model:
+        cmd += ['-m', model]
+    cmd += ['--sandbox', 'workspace-write' if edit_root else 'read-only', '-C', str(cwd),
+            '-c', 'web_search="live"',
+            '-c', 'shell_environment_policy.ignore_default_excludes=false', '-o', str(out_file), '-']
+    key = os.environ.get('OPENAI_API_KEY', '').strip()
+    if not key:
+        raise RuntimeError(f'{role} agent failed: OPENAI_API_KEY is not set')
+    env = os.environ.copy()
+    for name in list(env):
+        if name != 'OPENAI_API_KEY' and any(part in name.upper() for part in ('KEY', 'SECRET', 'TOKEN')):
+            env.pop(name, None)
+    env.pop('OPENAI_API_KEY', None)
+    env['CODEX_API_KEY'] = key
+    log(f'codex {role} started')
+    try:
+        with tempfile.TemporaryDirectory(prefix='income-desk-codex-home-') as codex_home:
+            env['CODEX_HOME'] = codex_home
+            result = subprocess.run(cmd, input=prompt + CODEX_RULES.format(root=ROOT, write=write), cwd=cwd,
+                                    env=env, capture_output=True, text=True, timeout=TIMEOUTS[role])
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f'{role} agent (codex) timed out after {TIMEOUTS[role] // 60} min') from exc
+    stdout = (result.stdout or '').replace(key, '[redacted]')
+    stderr = (result.stderr or '').replace(key, '[redacted]')
+    (cycle_dir / f'{role}.codex.log').write_text(stdout + '\n--- stderr ---\n' + stderr)
+    text = out_file.read_text().strip() if out_file.exists() else ''
+    if result.returncode or not text:
+        diagnostic = (stderr or stdout).strip()[-300:]
+        raise RuntimeError(f'{role} agent (codex) failed: {diagnostic}')
+    text = f'_Written by Codex._\n\n{text}'
+    (cycle_dir / f'{role}.md').write_text(text)
+    log(f'codex {role} finished')
+    return text
+
+
+# ---------------------------------------------------------------------------- cycle
+class Supervisor:
+    def __init__(self):
+        DATA.mkdir(exist_ok=True)
+        CYCLES.mkdir(exist_ok=True)
+        self.children = Children()
+        self.cycle_thread = None
+        self.stop = False
+        self.restart_requested = False  # set after a deploy/rollback that changed selfimprove/
+
+    # ---- scheduling
+    def tick(self):
+        self.children.ensure()
+        if self.cycle_thread and self.cycle_thread.is_alive():
+            return
+        db = db_connect()
+        try:
+            self.score_live(db)
+            self.maybe_weekly_digest(db)
+        except Exception as exc:  # noqa: BLE001 - reporting must never stop the loop
+            log(f'scorecard/digest error: {exc}')
+        try:
+            pending = db.execute("SELECT * FROM improvements WHERE status='deployed' ORDER BY id DESC").fetchone()
+            resume = db.execute("""SELECT id,evaluated_idea_id,kind,trigger FROM improvements
+                WHERE status='resume' AND COALESCE(retry_after,0)<=? ORDER BY id LIMIT 1""", (time.time(),)).fetchone()
+            waiting = db.execute("SELECT 1 FROM improvements WHERE status='resume'").fetchone()
+            if resume:
+                job = (self.run_cycle, resume['evaluated_idea_id'], resume['id'], resume['kind'], resume['trigger'])
+            elif waiting:
+                job = None  # a cycle is waiting out a usage limit; do not start another
+            elif pending:
+                job = self.review_job(db, pending)
+            else:
+                job = self.repair_job(db) or self.cycle_job(db)
+        finally:
+            db.close()
+        if job:
+            self.cycle_thread = threading.Thread(target=self.guard, args=job, daemon=True)
+            self.cycle_thread.start()
+
+    def guard(self, fn, *args):
+        try:
+            fn(*args)
+        except Exception as exc:  # noqa: BLE001 - recorded, never crashes the supervisor
+            log(f'cycle error: {exc}')
+
+    def capacity(self, db, gap_minutes):
+        day_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        # Only cycles that actually ran count; escalation notes (no base_version) do not,
+        # whether still open or marked resolved.
+        today = db.execute("""SELECT count(*) FROM improvements WHERE started_at>=?
+            AND COALESCE(base_version,'')!=''""", (day_start,)).fetchone()[0]
+        if today >= SETTINGS['max_cycles_per_day']:
+            return False
+        last = db.execute("""SELECT MAX(started_at) FROM improvements
+            WHERE COALESCE(base_version,'')!=''""").fetchone()[0] or 0
+        return time.time() - last >= gap_minutes * 60
+
+    def repair_job(self, db):
+        """Health check: if the last cycle or a recent research run went wrong, fix that first."""
+        problems, report = health_report(db, self.children.crashes)
+        handled = {sig for r in db.execute("SELECT trigger FROM improvements WHERE trigger!=''")
+                   for sig in r[0].split(',')}
+        fresh = [(sig, text) for sig, text in problems if sig not in handled]
+        if not fresh:
+            return None
+        sig, text = fresh[0]
+        if not sig.startswith('cycle:'):
+            sig = ','.join(s for s, _ in fresh if not s.startswith('cycle:'))  # one repair for the batch
+        if sig.startswith('cycle:'):
+            failed = db.execute('SELECT kind,trigger,evaluated_idea_id FROM improvements WHERE id=?',
+                                (int(sig.split(':')[1]),)).fetchone()
+            if failed and failed['kind'] == 'repair':
+                # A repair that itself failed is not retried in a loop: escalate to the owner.
+                self.escalate(db, sig, f'Automatic repair cycle failed; manual attention needed.\n{text}')
+                return None
+        if not self.capacity(db, REPAIR_GAP_MINUTES):
+            return None
+        idea = db.execute("""SELECT id FROM ideas WHERE status='complete'
+            ORDER BY completed_at DESC LIMIT 1""").fetchone()
+        log(f'health check found a problem to repair: {sig}')
+        return (self.run_cycle, idea['id'] if idea else None, None, 'repair', sig, report)
+
+    def escalate(self, db, sig, text):
+        t = time.time()
+        db.execute("""INSERT INTO improvements(status,kind,trigger,error,started_at,updated_at)
+                   VALUES('needs_attention','repair',?,?,?,?)""", (sig, text[:1000], t, t))
+        db.commit()
+        record_event(db, 'improve', f'Needs your attention: {text[:300]}')
+        telegram(f'Income Desk improver needs attention\n{text[:800]}')
+        log(f'escalated {sig}')
+
+    def cycle_job(self, db):
+        if not self.capacity(db, SETTINGS['min_minutes_between_cycles']):
+            return None
+        try:
+            idea = db.execute("""SELECT id FROM ideas WHERE status='complete' AND id NOT IN
+                (SELECT evaluated_idea_id FROM improvements WHERE evaluated_idea_id IS NOT NULL)
+                ORDER BY completed_at DESC LIMIT 1""").fetchone()
+        except sqlite3.OperationalError:
+            return None
+        return (self.run_cycle, idea['id']) if idea else None
+
+    def review_job(self, db, pending):
+        idea = db.execute("""SELECT id FROM ideas WHERE status='complete' AND started_version=?
+            AND completed_version=? ORDER BY completed_at LIMIT 1""",
+                          (pending['version'], pending['version'])).fetchone()
+        crashes = self.children.crashes_since(pending['deployed_at'] or 0)
+        failed = db.execute("""SELECT title,error FROM tasks WHERE status IN ('failed','blocked')
+            AND updated_at>=?""", (pending['deployed_at'] or 0,)).fetchall()
+        timed_out = time.time() - (pending['deployed_at'] or 0) > SETTINGS['review_timeout_hours'] * 3600
+        if idea or len(crashes) >= 3 or failed or timed_out:
+            evidence = {'crashes': crashes, 'failed_tasks': [dict(f) for f in failed], 'timed_out': timed_out}
+            return (self.run_review, pending['id'], idea['id'] if idea else None, evidence)
+        return None
+
+    # ---- improvement cycle
+    def run_cycle(self, idea_id, resume_id=None, kind='improve', trigger='', health=None):
+        db = db_connect()
+        version = current_version()
+        target = next_version(db)
+        t = time.time()
+        previous = None
+        if resume_id:
+            imp = resume_id
+            previous = db.execute('SELECT * FROM improvements WHERE id=?', (imp,)).fetchone()
+            update(db, imp, status='running', base_version=version, retry_after=None)
+            record_event(db, 'improve', f'Improvement cycle {imp} resumed (v{version})')
+        else:
+            cur = db.execute("""INSERT INTO improvements(status,step,base_version,evaluated_idea_id,kind,trigger,
+                             started_at,updated_at) VALUES('running','planning',?,?,?,?,?,?)""",
+                             (version, idea_id, kind, trigger, t, t))
+            db.commit()
+            imp = cur.lastrowid
+            record_event(db, 'improve', f'{"Repair" if kind == "repair" else "Improvement"} cycle {imp} started '
+                         f'({"fixing " + trigger if kind == "repair" else f"evaluating idea {idea_id}"}, v{version})')
+        cycle_dir = CYCLES / f'{imp:04d}'
+        cycle_dir.mkdir(parents=True, exist_ok=True)
+        worktree = WORKTREES / f'cycle-{imp:04d}'
+        branch = f'improve/cycle-{imp:04d}'
+        try:
+            if git('status', '--porcelain', '--untracked-files=no'):
+                raise RuntimeError('Live working tree has uncommitted changes; cycle skipped')
+            if not (cycle_dir / 'run.md').exists():
+                (cycle_dir / 'run.md').write_text(idea_run_markdown(db, idea_id) if idea_id
+                                                  else 'No completed research run yet.')
+                (cycle_dir / 'history.md').write_text(history_markdown(db))
+            if not (cycle_dir / 'health.md').exists():
+                if health is None:
+                    health = health_report(db, self.children.crashes)[1]
+                (cycle_dir / 'health.md').write_text(health)
+            mode = (REPAIR_MODE.format(trigger=trigger, cycle_dir=cycle_dir) if kind == 'repair'
+                    else IMPROVE_MODE.format(cycle_dir=cycle_dir))
+            values = dict(cycle_id=imp, version=version, cycle_dir=cycle_dir, next_version=target, mode=mode)
+
+            plan = previous['plan'] if previous and previous['plan'] else ''
+            if not plan:
+                plan = run_agent('plan', render('plan', **values), ROOT, [], cycle_dir)
+            update(db, imp, step='critiquing', plan=plan)
+            (cycle_dir / 'plan.md').write_text(plan)
+            diagnosis = (re.findall(r'DIAGNOSIS:\s*(AGENT|IMPLEMENTER|SUPERVISOR|TRANSIENT|NONE)', plan) or ['AGENT'])[-1]
+            if kind == 'repair' and diagnosis in ('TRANSIENT', 'NONE'):
+                update(db, imp, status='resolved', step='', headline='Health check: nothing to fix',
+                       summary=plan[-1500:])
+                record_event(db, 'improve', f'Repair cycle {imp}: {trigger} needs no code change ({diagnosis.lower()})')
+                return
+            if diagnosis == 'SUPERVISOR':
+                # The fault is in protected supervisor code, which cycles may not edit.
+                update(db, imp, status='needs_attention', step='',
+                       error='Root cause is in the protected supervisor; see the plan for the proposed fix.')
+                record_event(db, 'improve', f'Cycle {imp}: fault is in the protected supervisor; owner must fix it')
+                telegram(f'Income Desk improver needs attention: cycle {imp} traced {trigger or "a problem"} '
+                         f'to protected supervisor code. Proposed fix: {cycle_dir}/plan.md')
+                return
+
+            critique = previous['critique'] if previous and previous['critique'] else ''
+            if not critique:
+                critique = run_agent('critique', render('critique', **values), ROOT, [], cycle_dir)
+            verdict = (re.findall(r'VERDICT:\s*(APPROVE|REVISE|REJECT)', critique) or ['REVISE'])[-1]
+            update(db, imp, step='implementing', critique=critique)
+            (cycle_dir / 'critique.md').write_text(critique)
+            if verdict == 'REJECT':
+                update(db, imp, status='rejected', step='', error='Critic rejected the plan')
+                record_event(db, 'improve', f'Cycle {imp}: critic rejected the plan; nothing deployed')
+                return
+
+            WORKTREES.mkdir(exist_ok=True)
+            if worktree.exists():
+                git('worktree', 'remove', '--force', str(worktree), check=False)
+            git('branch', '-D', branch, check=False)
+            git('worktree', 'add', '-b', branch, str(worktree), 'HEAD')
+            tools = ['Bash(make test)', 'Bash(make check)', 'Bash(PYTHONPATH=src python3 -m unittest:*)',
+                     'Bash(git diff:*)', 'Bash(git status)']
+            final = run_agent(
+                'implement', render('implement', worktree=worktree, verdict=verdict, **values), worktree,
+                tools, cycle_dir, edit_root=worktree)
+            update(db, imp, step='verifying', final_plan=final)
+            try:
+                meta = self.verify(worktree, target)
+            except VerifyError as exc:
+                # Check the run: give the implementer one chance to repair what verification rejected.
+                log(f'verification failed, asking the implementer to fix it: {exc}')
+                record_event(db, 'improve', f'Cycle {imp}: verification failed ({str(exc)[:200]}); implementer fixing')
+                update(db, imp, step='fixing verification')
+                (cycle_dir / 'verify_error.md').write_text(str(exc))
+                fix = run_agent('fix', render('fix', worktree=worktree, error=str(exc), **values), worktree,
+                                 tools, cycle_dir, edit_root=worktree)
+                final += '\n\n## Fix after verification failure\n' + fix
+                update(db, imp, step='verifying', final_plan=final)
+                meta = self.verify(worktree, target)
+            update(db, imp, step='quality check')
+            meta['quality'] = self.bench_gate(db, imp, worktree, meta['paths'], cycle_dir, version)
+            self.write_doc(worktree, target, version, meta, plan, critique, final)
+            git('add', '-A', cwd=worktree)
+            git('commit', '-q', '-m', f'v{target}: {meta["headline"]}\n\n' + '\n'.join(
+                f'- {c}' for c in meta['changes']) + '\n\nAutomated improvement cycle '
+                f'{imp} (plan → critique → implement → verify).\n\n'
+                'Co-Authored-By: Codex <noreply@openai.com>', cwd=worktree)
+            sha = git('rev-parse', 'HEAD', cwd=worktree)
+            # Deploy: fast-forward the live tree, tag, push, restart.
+            if subprocess.run(['git', 'merge-base', '--is-ancestor', 'main', branch], cwd=ROOT).returncode:
+                # main moved during the cycle (e.g. a manual fix): rebase and re-test first.
+                git('rebase', 'main', cwd=worktree)
+                for cmd in (['make', 'test'], ['make', 'check']):
+                    if subprocess.run(cmd, cwd=worktree, capture_output=True, timeout=900).returncode:
+                        raise RuntimeError('Tests failed after rebasing onto newer main')
+                sha = git('rev-parse', 'HEAD', cwd=worktree)
+            before = git('rev-parse', 'HEAD')
+            git('merge', '--ff-only', branch)
+            touched = git('diff', '--name-only', before, sha).split()
+            git('tag', '-a', f'v{target}', '-m', meta['headline'])
+            self.push()
+            update(db, imp, status='deployed', step='awaiting review', version=target,
+                   headline=meta['headline'], summary=meta.get('summary', ''),
+                   changes=json.dumps(meta['changes']), expected_effect=meta.get('expected_effect', ''),
+                   commit_sha=sha, deployed_at=time.time())
+            record_event(db, 'deploy', f'Agent v{target} deployed: {meta["headline"]}')
+            restarted = time.time()
+            update(db, imp, step='smoke test')
+            self.children.restart_all()
+            problem = self.smoke_test(db, restarted)
+            if problem and not self.stop:
+                row = db.execute('SELECT * FROM improvements WHERE id=?', (imp,)).fetchone()
+                self.rollback(row)
+                update(db, imp, status='rolled_back', step='', decision='rollback',
+                       review=f'Post-deploy smoke test failed: {problem}', reviewed_at=time.time())
+                record_event(db, 'rollback', f'Agent v{target} rolled back: smoke test failed ({problem})')
+                telegram(f'Income Desk agent v{target} rolled back to v{version}: {problem}')
+                return
+            update(db, imp, step='awaiting review')
+            telegram(f'Income Desk agent v{target} deployed\n{meta["headline"]}\n'
+                     'It will be reviewed after the next research run.')
+            if guard.touches_supervisor(touched):
+                # The supervisor changed itself: hand over to the protected launcher, which
+                # checks the new code and reverts it if it does not run.
+                UPDATE_STATE.write_text(json.dumps({'good_sha': before, 'new_sha': sha, 'version': target,
+                                                    'at': time.time()}))
+                record_event(db, 'deploy', f'Supervisor updated itself in v{target}; restarting it')
+                self.restart_requested = True
+        except BenchRegression as exc:
+            update(db, imp, status='rejected', step='', error=str(exc)[:1000])
+            record_event(db, 'improve', f'Cycle {imp} rejected by the held-out quality check: {str(exc)[:200]}')
+            return
+        except Exception as exc:  # noqa: BLE001
+            message = str(exc)
+            already = previous and TRANSIENT.search(previous['error'] or '') and 'timed out' in message
+            if TRANSIENT.search(message) and not already:
+                retry = time.time() + TRANSIENT_RETRY_MINUTES * 60
+                update(db, imp, status='resume', error=message[:1000], retry_after=retry)
+                record_event(db, 'improve', f'Cycle {imp} paused ({message[:160]}); resumes at '
+                             f'{datetime.fromtimestamp(retry).strftime("%H:%M")}')
+                return
+            update(db, imp, status='failed', step='', error=message[:1000])
+            record_event(db, 'improve', f'Cycle {imp} failed: {message[:300]}')
+            raise
+        finally:
+            if worktree.exists():
+                git('worktree', 'remove', '--force', str(worktree), check=False)
+            git('branch', '-D', branch, check=False)
+            db.close()
+
+    def verify(self, worktree, target):
+        meta_path = worktree / '.improvement.json'
+        if not meta_path.exists():
+            raise VerifyError('Implementer did not write .improvement.json')
+        try:
+            meta = json.loads(meta_path.read_text())
+        except ValueError as exc:
+            raise VerifyError(f'.improvement.json is not valid JSON: {exc}') from exc
+        headline = ' '.join(str(meta.get('headline', '')).split())
+        if not headline or len(headline) > 200:
+            raise VerifyError('Headline missing or longer than 200 characters')
+        meta['headline'] = headline
+        meta['changes'] = [str(c) for c in meta.get('changes', []) if str(c).strip()] or [headline]
+        if current_version(worktree / 'src' / 'income_agent' / '__init__.py') != target:
+            raise VerifyError(f'Version was not bumped to {target}')
+        paths = [p for p in changed_paths(worktree) if p != '.improvement.json']
+        if not paths:
+            raise VerifyError('Implementer made no changes')
+        for path in paths:
+            if not path_allowed(path):
+                raise VerifyError(f'Change outside allowed paths: {path}')
+        live_cfg = (ROOT / 'config' / 'agent.toml').read_text()
+        new_cfg = (worktree / 'config' / 'agent.toml').read_text()
+        if not backend_is_codex(new_cfg):
+            raise VerifyError('runtime.backend must remain codex')
+        git('add', '-A', '--intent-to-add', cwd=worktree)  # new files show up in the diff
+        diff = git('diff', 'HEAD', '--', '.', ':(exclude).improvement.json', cwd=worktree)
+        deleted = git('diff', 'HEAD', '--name-only', '--diff-filter=D', cwd=worktree).split()
+        research_file = worktree / 'src' / 'income_agent' / 'research.py'
+        hard, warnings = guard.integrity_findings(diff, deleted, research_file.read_text()
+                                                  if research_file.exists() else '')
+        if hard:
+            raise VerifyError('Integrity check failed: ' + '; '.join(hard))
+        meta['integrity_warnings'] = warnings
+        meta['paths'] = paths
+        for target_cmd in (['make', 'test'], ['make', 'check']):
+            result = subprocess.run(target_cmd, cwd=worktree, capture_output=True, text=True, timeout=900)
+            if result.returncode:
+                raise VerifyError(f'{" ".join(target_cmd)} failed: {(result.stdout + result.stderr)[-600:]}')
+        meta_path.unlink()
+        return meta
+
+    # ---- held-out quality check
+    def bench_gate(self, db, imp, worktree, paths, cycle_dir, version):
+        """Re-run the summary stage of the reference ideas on the candidate; reject regressions."""
+        if not any(p.startswith(('src/income_agent/', 'config/')) for p in paths):
+            note = 'Skipped: the change does not touch the research agent.'
+            (cycle_dir / 'bench.md').write_text(f'# Quality check\n\n{note}\n')
+            return note
+        ids = golden_ids()
+        base_reports = self.baseline_reports(db, version, ids)
+        base = {i: r for i, r in self.score_reports(db, base_reports, version, None, 'baseline',
+                                                    record=False).items() if r['composite'] > 0}
+        if not base:
+            note = 'Skipped: the live version could not produce baseline summaries.'
+            (cycle_dir / 'bench.md').write_text(f'# Quality check\n\n{note}\n')
+            return note
+        cand_reports = run_bench(worktree, ids, cycle_dir / 'bench_candidate.json')
+        cand = self.score_reports(db, cand_reports, f'cycle-{imp}', imp, 'candidate')
+        common = sorted(base)
+        mb = scorecard.mean([base[i] for i in common])
+        mc = scorecard.mean([cand[i] for i in common])
+        if mc < mb - BENCH_TOLERANCE:
+            log(f'quality check: {mb} -> {mc}; re-running the candidate once (model output varies)')
+            again = self.score_reports(db, run_bench(worktree, ids, cycle_dir / 'bench_candidate_rerun.json'),
+                                       f'cycle-{imp}', imp, 'candidate-rerun')
+            for i in common:
+                cand[i] = dict(cand[i], composite=round((cand[i]['composite'] + again[i]['composite']) / 2, 1))
+            mc = scorecard.mean([cand[i] for i in common])
+        rows = ['| Idea | Live | Candidate | Verdict live → candidate |', '|---|---|---|---|']
+        for i in common:
+            rows.append(f'| {i} | {base[i]["composite"]} | {cand[i]["composite"]} | '
+                        f'{base_reports[i].get("verdict", "?")} → {cand_reports.get(i, {}).get("verdict", "?")} |')
+        flags = []
+        if mc - mb > SUSPICIOUS_JUMP:
+            flags.append(f'SUSPICIOUS JUMP of {round(mc - mb, 1)} points: check for gaming before keeping it.')
+        summary = f'Quality check on {len(common)} reference ideas: {mb} → {mc}'
+        judged = ''
+        if mc >= mb - BENCH_TOLERANCE:
+            try:
+                judged = self.judge(cycle_dir, base_reports, cand_reports)
+            except Exception as exc:  # noqa: BLE001 - the judge is advisory
+                judged = f'Judge unavailable: {str(exc)[:200]}'
+        (cycle_dir / 'bench.md').write_text('\n\n'.join(
+            ['# Quality check (held-out benchmark)', summary, '\n'.join(rows), *flags,
+             '## Independent judge\n' + (judged or 'Not run.')]))
+        if mc < mb - BENCH_TOLERANCE:
+            raise BenchRegression(f'{summary} (more than {BENCH_TOLERANCE} points worse); see {cycle_dir}/bench.md')
+        record_event(db, 'improve', f'Cycle {imp}: {summary}' + (f' · {flags[0]}' if flags else ''))
+        return summary + (f'\n\n{judged.splitlines()[0]}' if judged else '') + ''.join(f'\n\n{f}' for f in flags)
+
+    def baseline_reports(self, db, version, ids):
+        """Reports from the live code, cached per version (one model call per reference idea)."""
+        cache = DATA / 'eval' / f'baseline-v{version}.json'
+        cached = {}
+        if cache.exists():
+            cached = {int(k): v for k, v in json.loads(cache.read_text()).items()}
+        missing = [i for i in ids if i not in cached or 'error' in cached[i]]
+        if missing:
+            log(f'quality check: building the v{version} baseline for {len(missing)} reference ideas')
+            fresh = run_bench(ROOT, missing, DATA / 'eval' / f'baseline-v{version}.tmp.json')
+            cached.update(fresh)
+            cache.write_text(json.dumps({str(k): v for k, v in cached.items()}))
+            self.score_reports(db, fresh, version, None, 'baseline')
+        return {i: cached[i] for i in ids if i in cached}
+
+    def score_reports(self, db, reports, version, imp, tag, record=True):
+        results = {}
+        for i, report in reports.items():
+            if 'error' in report:
+                result = {'composite': 0.0, 'valid': False, 'error': str(report['error'])[:300]}
+            else:
+                result = scorecard.score_report(report, scorecard.notes_text(db, i))
+            if record:
+                scorecard.record(db, i, version, 'bench', result, imp, tag)
+            results[i] = result
+        return results
+
+    def judge(self, cycle_dir, base_reports, cand_reports):
+        """Pairwise comparison by an independent model, in random order (advisory)."""
+        items, order = [], {}
+        for i in sorted(set(base_reports) & set(cand_reports)):
+            if 'error' in base_reports[i] or 'error' in cand_reports[i]:
+                continue
+            new_is_a = random.random() < 0.5
+            pair = (cand_reports[i], base_reports[i]) if new_is_a else (base_reports[i], cand_reports[i])
+            for label, report in zip('AB', pair):
+                slim = {k: v for k, v in report.items() if k not in ('metrics', 'key_figures')}
+                (cycle_dir / f'judge_{i}_{label}.json').write_text(json.dumps(slim, indent=1))
+            items.append(str(i))
+            order[i] = 'A' if new_is_a else 'B'
+        if not items:
+            return ''
+        text = run_agent('judge', scorecard.JUDGE_PROMPT.format(cycle_dir=cycle_dir, items=', '.join(items)),
+                         ROOT, [], cycle_dir)
+        wins = {'candidate': 0, 'live': 0, 'tie': 0}
+        for idea, pick in re.findall(r'IDEA\s+(\d+):\s*(A|B|TIE)', text):
+            if int(idea) not in order:
+                continue
+            key = 'tie' if pick == 'TIE' else ('candidate' if pick == order[int(idea)] else 'live')
+            wins[key] += 1
+        judge_name = 'Codex (same family)' if SAME_FAMILY_NOTE in text else 'Claude'
+        return (f'Judge ({judge_name}, random order): candidate better {wins["candidate"]}, '
+                f'live better {wins["live"]}, tie {wins["tie"]}\n\n{text}')
+
+    def score_live(self, db):
+        """Score every newly completed research run (deterministic, no model calls)."""
+        scorecard.ensure_table(db)
+        rows = db.execute("""SELECT id,report,completed_version FROM ideas WHERE status='complete'
+            AND report IS NOT NULL AND id NOT IN (SELECT idea_id FROM quality_scores WHERE source='live')""").fetchall()
+        for row in rows:
+            result = scorecard.score_report(json.loads(row['report']), scorecard.notes_text(db, row['id']))
+            scorecard.record(db, row['id'], row['completed_version'] or '', 'live', result)
+
+    def maybe_weekly_digest(self, db, local_now=None):
+        """Monday-morning summary for the owner: what the loop shipped and whether quality moved."""
+        local_now = local_now or datetime.now()
+        week = local_now.strftime('%G-W%V')
+        if local_now.weekday() != 0 or local_now.hour < 8:
+            return None
+        row = db.execute("SELECT value FROM controls WHERE key='improver_weekly'").fetchone()
+        if row and row[0] == week:
+            return None
+        db.execute("INSERT OR REPLACE INTO controls(key,value) VALUES('improver_weekly',?)", (week,))
+        db.commit()
+        text = weekly_digest(db, time.time())
+        telegram(text)
+        return text
+
+    def smoke_test(self, db, since):
+        """Right after a deploy: both processes stay up and the worker completes a loop."""
+        deadline = time.time() + SMOKE_SECONDS
+        while time.time() < deadline:
+            time.sleep(10)
+            if self.stop:
+                return None  # the supervisor is shutting down: children stop on purpose
+            dead = [n for n, p in self.children.procs.items() if p.poll() is not None]
+            dead += [c[0] for c in self.children.crashes_since(since)]
+            if dead:
+                return f'{", ".join(dead)} exited right after the restart'
+            beat = db.execute("SELECT value FROM controls WHERE key='heartbeat'").fetchone()
+            if beat and float(beat[0]) >= since:
+                return None
+        return f'worker sent no heartbeat within {SMOKE_SECONDS} s of the restart'
+
+    def write_doc(self, worktree, target, base, meta, plan, critique, final):
+        doc = worktree / 'docs' / 'improvements' / f'v{target}.md'
+        doc.parent.mkdir(parents=True, exist_ok=True)
+        doc.write_text('\n\n'.join([
+            f'# v{target} (from v{base})', f'**{meta["headline"]}**', meta.get('summary', ''),
+            '## Changes\n' + '\n'.join(f'- {c}' for c in meta['changes']),
+            f'## Expected effect\n{meta.get("expected_effect", "")}', f'## Tests\n{meta.get("tests", "")}',
+            f'## Quality check\n{meta.get("quality", "")}'
+            + ('\n\nIntegrity warnings: ' + '; '.join(meta['integrity_warnings'])
+               if meta.get('integrity_warnings') else ''),
+            '## Final plan and implementation\n' + final, '## Critique\n' + critique,
+            '## Original evaluation and plan\n' + plan]))
+
+    def push(self):
+        if git('remote', check=False):
+            result = subprocess.run(['git', 'push', '--follow-tags', SETTINGS['github_remote'], 'HEAD'],
+                                    cwd=ROOT, capture_output=True, text=True)
+            if result.returncode:
+                log('git push failed: ' + result.stderr.strip()[:300])
+
+    # ---- release review
+    def run_review(self, imp_id, idea_id, evidence):
+        db = db_connect()
+        imp = db.execute('SELECT * FROM improvements WHERE id=?', (imp_id,)).fetchone()
+        cycle_dir = CYCLES / f'{imp_id:04d}'
+        cycle_dir.mkdir(parents=True, exist_ok=True)
+        update(db, imp_id, step='reviewing', review_idea_id=idea_id)
+        try:
+            if len(evidence['crashes']) >= 3 and not idea_id:
+                text = f'Worker/dashboard crashed {len(evidence["crashes"])} times after deploy.\nDECISION: ROLLBACK'
+            else:
+                (cycle_dir / 'improvement.md').write_text('\n\n'.join([
+                    f'# v{imp["version"]}: {imp["headline"]}', imp['summary'],
+                    'Changes:\n' + '\n'.join(f'- {c}' for c in json.loads(imp['changes'])),
+                    f'Expected effect: {imp["expected_effect"]}', '# Plan\n' + imp['plan'],
+                    '# Critique\n' + imp['critique'], '# Final plan\n' + imp['final_plan']]))
+                review_run = idea_run_markdown(db, idea_id) if idea_id else 'No research run completed.'
+                review_run += '\n\n## Failure evidence since deploy\n' + json.dumps(evidence, indent=2, default=str)
+                review_run += '\n\n' + quality_evidence(db, imp, cycle_dir)
+                (cycle_dir / 'review_run.md').write_text(review_run)
+                base = db.execute("""SELECT id FROM ideas WHERE status='complete' AND completed_version!=?
+                    ORDER BY completed_at DESC LIMIT 1""", (imp['version'],)).fetchone()
+                (cycle_dir / 'baseline_run.md').write_text(
+                    idea_run_markdown(db, base['id']) if base else 'No baseline run available.')
+                text = run_agent('review', render(
+                    'review', version=imp['version'], base_version=imp['base_version'],
+                    headline=imp['headline'], cycle_dir=cycle_dir), ROOT, [], cycle_dir)
+            decision = (re.findall(r'DECISION:\s*(KEEP|ROLLBACK)', text) or ['KEEP'])[-1]
+            if decision == 'ROLLBACK':
+                self.rollback(imp)
+                update(db, imp_id, status='rolled_back', step='', review=text, decision='rollback',
+                       reviewed_at=time.time())
+                record_event(db, 'rollback', f'Agent v{imp["version"]} rolled back to v{imp["base_version"]}')
+                telegram(f'Income Desk agent v{imp["version"]} rolled back to v{imp["base_version"]} '
+                         'after release review.')
+            else:
+                update(db, imp_id, status='kept', step='', review=text, decision='keep', reviewed_at=time.time())
+                record_event(db, 'review', f'Agent v{imp["version"]} passed release review; kept')
+        except Exception as exc:  # noqa: BLE001
+            update(db, imp_id, step='review failed — will retry', error=str(exc)[:1000])
+            record_event(db, 'review', f'Release review of v{imp["version"]} failed: {str(exc)[:300]}')
+            time.sleep(600)
+            raise
+        finally:
+            db.close()
+
+    def rollback(self, imp):
+        if git('status', '--porcelain', '--untracked-files=no'):
+            raise RuntimeError('Live working tree has uncommitted changes; cannot roll back safely')
+        touched = git('diff', '--name-only', f'{imp["commit_sha"]}^', imp['commit_sha'], check=False).split()
+        git('revert', '--no-edit', imp['commit_sha'])
+        git('commit', '--amend', '-q', '-m',
+            f'Roll back v{imp["version"]} to v{imp["base_version"]} after release review\n\n'
+            'Co-Authored-By: Codex <noreply@openai.com>')
+        self.push()
+        self.children.restart_all()
+        if guard.touches_supervisor(touched):
+            UPDATE_STATE.unlink(missing_ok=True)
+            self.restart_requested = True  # run the restored supervisor code
+
+    # ---- main loop
+    def run(self):
+        def handle(*_):
+            self.stop = True
+
+        signal.signal(signal.SIGTERM, handle)
+        signal.signal(signal.SIGINT, handle)
+        if not shutil.which('codex'):
+            log('Codex CLI not found: improvement cycles disabled, supervising only')
+        elif not os.environ.get('OPENAI_API_KEY', '').strip():
+            log('OPENAI_API_KEY is not set: improvement cycles disabled, supervising only')
+        log(f'supervisor started on v{current_version()}')
+        db = db_connect()
+        interrupted = db.execute("UPDATE improvements SET status='resume',updated_at=? WHERE status='running'", (time.time(),)).rowcount
+        db.execute("UPDATE improvements SET step='awaiting review' WHERE status='deployed'")
+        db.commit()
+        db.close()
+        if interrupted:
+            log(f'{interrupted} interrupted cycle(s) will resume from their last finished step')
+        git('worktree', 'prune', check=False)
+        while not self.stop and not self.restart_requested:
+            try:
+                if shutil.which('codex') and os.environ.get('OPENAI_API_KEY', '').strip():
+                    self.tick()
+                else:
+                    self.children.ensure()
+            except Exception as exc:  # noqa: BLE001
+                log(f'supervisor tick error: {exc}')
+            for _ in range(SETTINGS['poll_seconds']):
+                if self.stop:
+                    break
+                time.sleep(1)
+        if self.restart_requested and not self.stop:
+            if self.cycle_thread and self.cycle_thread.is_alive():
+                self.cycle_thread.join()
+            log('supervisor code changed; stopping children and restarting on the new code')
+            self.children.stop('dashboard', grace=10)
+            self.children.stop('worker', grace=900)  # let a running research step finish
+            return guard.RESTART_EXIT_CODE
+        log('stopping children')
+        self.children.shutdown()
+        return 0
+
+
+if __name__ == '__main__':
+    sys.exit(Supervisor().run())

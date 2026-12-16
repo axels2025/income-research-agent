@@ -1,0 +1,8 @@
+#!/bin/sh
+# Run from any directory without installation or PYTHONPATH setup.
+AGENT_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+export PYTHONPATH="$AGENT_ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
+if [ -x "$AGENT_ROOT/.venv/bin/python" ]; then
+    exec "$AGENT_ROOT/.venv/bin/python" -m income_agent.cli "$@"
+fi
+exec python3 -m income_agent.cli "$@"

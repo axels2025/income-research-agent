@@ -1,0 +1,701 @@
+"""Deterministic income calculator.
+
+The summary model call extracts a small block of numeric inputs (`metrics_inputs`);
+this module turns them into reproducible figures: yields before and after costs and
+tax, the spread over one named cash benchmark, break-even price falls, months to
+recover trading costs, and stress / sensitivity tables. Formulas and assumptions are
+documented in docs/metrics.md.
+
+Conventions: every `*_pct` value is in percentage points (5.5 means 5.5 %), per-unit
+amounts are in currency units (dollars, not cents), tax rates in the profile are
+fractions (0.32). Inputs are never rescaled; implausible values only raise warnings.
+`compute` never raises.
+"""
+
+import math
+import re
+
+DEFAULT_MARGINAL_RATE = 0.32
+DEFAULT_SENSITIVITY_RATES = [0.0, 0.32, 0.47]
+DEFAULT_CAPITAL = 100000.0
+GRID_INCOME_CHANGES = [0, -25, -50, -100]
+GRID_PRICE_CHANGES = [-20, -10, 0, 10]
+ANNUALISED_TOLERANCE_PP = 0.15
+
+_CENTS = re.compile(r'¢|\bcents?\b|\d\s*c$', re.I)
+_NUMBER = re.compile(r'[+-]?\d+(?:\.\d+)?')
+# Within one clause; a "." only continues the clause inside a decimal number ("5.50%").
+_CLAUSE = r'(?:[^.;]|(?<=\d)\.(?=\d)){0,80}?'
+_BELOW = re.compile(
+    r'\b(below|less than|lower than|under|trails?|behind|short of|beneath)\b'
+    + _CLAUSE + r'\b(cash|savings?|deposits?|benchmark|risk-free)\b', re.I)
+_ABOVE = re.compile(
+    r'\b(above|more than|higher than|exceeds?|exceeding|beats?|ahead of|outperforms?)\b'
+    + _CLAUSE + r'\b(cash|savings?|deposits?|benchmark|risk-free)\b', re.I)
+_INTRO_WORDS = r'(?:intro|introductory|bonus|promo|promotional|honeymoon|teaser)'
+_INTRO = re.compile(r'\b' + _INTRO_WORDS + r'\b', re.I)
+# A negated clause ("no introductory rate or bonus activity requirement") runs from the
+# negation to the next punctuation mark or contrasting word; intro words inside it are
+# not a warning sign. "bonus-free" is negated too.
+_NEGATED = re.compile(
+    r'\b(?:no|not|without|non)\b[^.;,:!?]*?'
+    r'(?=$|[.;,:!?]|\b(?:but|however|except|unless|plus|includes?|requires?|if)\b)', re.I)
+_INTRO_FREE = re.compile(r'\b' + _INTRO_WORDS + r'[\s-]free\b', re.I)
+TRACK_RECORD_MIN_YEARS = 10
+MAX_REPAY_YEARS_FOR_PURSUE = 10
+SHARPE_TOLERANCE = 0.15
+# (label, must start on or before, must end on or after) as YYYY*12+month
+_CRISES = [('2008', 2008 * 12 + 9, 2009 * 12 + 3), ('2020', 2020 * 12 + 2, 2020 * 12 + 4),
+           ('2022', 2022 * 12 + 1, 2022 * 12 + 10)]
+
+
+def looks_like_intro_rate(text):
+    """True when the text mentions an intro/bonus rate outside a negated clause."""
+    text = _INTRO_FREE.sub(' ', str(text or ''))
+    return bool(_INTRO.search(_NEGATED.sub(' ', text)))
+
+
+def _month_index(value):
+    m = re.fullmatch(r'\s*(\d{4})(?:-(\d{1,2}))?(?:-\d{1,2})?\s*', str(value or ''))
+    if not m:
+        return None
+    month = int(m.group(2) or 1)
+    return int(m.group(1)) * 12 + month if 1 <= month <= 12 else None
+
+
+def _phi(z):
+    return 0.5 * (1 + math.erf(z / math.sqrt(2)))
+
+
+def _after_tax(x, m):
+    """Tax positive returns at m; no tax credit for negative ones (conservative)."""
+    return x * (1 - m) if x > 0 else x
+
+
+def num(value):
+    """Tolerant number parser: 1.55, "A$1.55", "5.5%", "5,265" -> float; None if unknown.
+
+    Strings in cents ("8.16c", "8.16¢") are rejected because the unit is dollars."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) if math.isfinite(value) else None
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text or _CENTS.search(text):
+        return None
+    text = re.sub(r'(?i)\b(?:aud|usd|nzd|eur|gbp|pp|pa|p\.a\.)\b', '', text)
+    text = re.sub(r'(?i)[a-z]{0,3}\$', '', text)
+    text = text.replace(',', '').replace('%', '').replace(' ', '')
+    if not re.fullmatch(r'[+-]?(?:\d+(?:\.\d*)?|\.\d+)', text):
+        return None
+    result = float(text)
+    return result if math.isfinite(result) else None
+
+
+def looks_like_fraction(value):
+    """True for a *_pct value that was probably given as a fraction (0.0485 for 4.85 %)."""
+    return value is not None and 0 < abs(value) < 0.2
+
+
+def looks_like_cents(income_per_unit, price):
+    """True when income ÷ price implies a yield above 25 %: income in cents, not dollars?"""
+    return (income_per_unit is not None and price is not None and price > 0
+            and income_per_unit / price * 100 > 25)
+
+
+POLICY_GAP_PP = 1.0
+
+
+def _pct(x, digits=2):
+    return 'n/a' if x is None else f'{x:+.{digits}f}' if x < 0 else f'{x:.{digits}f}'
+
+
+def _money(x, currency=''):
+    if x is None:
+        return 'n/a'
+    sign = '−' if x < 0 else ''
+    return f'{sign}{currency}{abs(x):,.0f}'
+
+
+def _round(x, digits=4):
+    return None if x is None else round(x, digits)
+
+
+def compute(inputs, profile=None, report=None, idea=None, extra_warnings=None):
+    """Return {"values", "rows", "tables", "assumptions", "warnings", "inputs"}.
+
+    `extra_warnings` (e.g. from merging the key-figures stage) are appended to the
+    Checks. Keys starting with "_" (provenance) are metadata, not inputs."""
+    warnings = []
+    extra = [str(w) for w in extra_warnings or []]
+    try:
+        result = _compute(inputs, profile, report, idea, warnings)
+        result['warnings'] += extra
+        return result
+    except Exception as exc:  # defensive: the report must never fail because of this
+        warnings.append(f'Calculator error ({type(exc).__name__}); key numbers skipped.')
+        warnings += extra
+        return {'values': {}, 'rows': [], 'tables': [], 'assumptions': [],
+                'warnings': warnings, 'inputs': inputs if isinstance(inputs, dict) else {}}
+
+
+def _compute(inputs, profile, report, idea, warnings):
+    if not isinstance(inputs, dict):
+        if inputs is not None:
+            warnings.append('metrics_inputs was not an object; key numbers skipped.')
+        else:
+            warnings.append('No metrics_inputs extracted; key numbers skipped.')
+        inputs = {}
+    report = report if isinstance(report, dict) else {}
+    if profile is None:
+        warnings.append('No investor profile given; default tax assumptions used.')
+        profile = {}
+    m = num(profile.get('marginal_tax_rate'))
+    m = DEFAULT_MARGINAL_RATE if m is None else m
+    rates = profile.get('tax_rates_for_sensitivity')
+    rates = [num(r) for r in rates] if isinstance(rates, list) else list(DEFAULT_SENSITIVITY_RATES)
+    rates = [r for r in rates if r is not None] or list(DEFAULT_SENSITIVITY_RATES)
+    jurisdiction = str(profile.get('jurisdiction') or '')
+    currency = str(profile.get('currency') or '')
+    cur = 'A$' if currency.upper() == 'AUD' else (currency + ' ' if currency else '')
+
+    def field(key):
+        return num(inputs.get(key))
+
+    price = field('price')
+    if price is not None and price <= 0:
+        warnings.append(f'Price {price} is not positive; per-unit yields skipped.')
+        price = None
+    capital = field('capital')
+    if capital is None or capital <= 0:
+        capital = DEFAULT_CAPITAL
+    trailing = field('income_per_unit_trailing_12m')
+    run_rate = field('income_per_unit_run_rate_annual')
+    payments = field('payments_per_year')
+    gross_input = field('gross_cash_yield_pct')
+    cost = field('round_trip_cost_pct')
+    holding = field('holding_years')
+    if holding is None or holding <= 0:
+        holding = 1.0
+    franking_rate = field('franking_company_tax_rate_pct')
+    franked = field('franked_share_pct')
+    bench = inputs.get('cash_benchmark')
+    bench = bench if isinstance(bench, dict) else {}
+    bench_rate = num(bench.get('rate_pct'))
+    payoff = str(inputs.get('payoff_type') or 'linear').strip().lower()
+    category = str((idea or {}).get('category') or '').strip().lower()
+    short_option = payoff == 'short_option' or category == 'options'
+
+    # ---- plausibility checks (never rescale) -------------------------------------
+    def fraction_check(name, value):
+        if looks_like_fraction(value):
+            warnings.append(f'{name} = {value} looks like a fraction; *_pct fields are '
+                            'percentage points (5.5 means 5.5 %). Value used as given.')
+
+    fraction_check('gross_cash_yield_pct', gross_input)
+    fraction_check('cash_benchmark.rate_pct', bench_rate)
+    scenarios = inputs.get('stress_scenarios')
+    scenarios = [s for s in scenarios if isinstance(s, dict)] if isinstance(scenarios, list) else []
+    for s in scenarios:
+        for key in ('capital_change_pct', 'income_change_pct'):
+            fraction_check(f'stress_scenarios[{s.get("name", "?")}].{key}', num(s.get(key)))
+    if franked is not None and 0 < franked < 1:
+        warnings.append(f'franked_share_pct = {franked} looks like a fraction (100 = fully franked).')
+    if franking_rate is not None and 0 < franking_rate <= 1:
+        warnings.append(f'franking_company_tax_rate_pct = {franking_rate} looks like a fraction '
+                        '(30 = 30 % company tax).')
+
+    # ---- yields -------------------------------------------------------------------
+    v = {}
+    if price is not None and trailing is not None:
+        v['gross_yield_trailing_pct'] = trailing / price * 100
+    if price is not None and run_rate is not None:
+        v['gross_yield_run_rate_pct'] = run_rate / price * 100
+    gross = v.get('gross_yield_run_rate_pct', v.get('gross_yield_trailing_pct', gross_input))
+    if gross is None:
+        warnings.append('Gross cash yield unknown (need price and income per unit, or '
+                        'gross_cash_yield_pct): yields, comparison, break-evens and tables skipped.')
+    else:
+        v['gross_yield_pct'] = gross
+        if gross > 25:
+            warnings.append(f'Gross yield {gross:.1f} % is above 25 % — income per unit in cents '
+                            'instead of dollars?')
+    if cost is None:
+        warnings.append('round_trip_cost_pct unknown; costs assumed to be 0.')
+        cost = 0.0
+    cost_drag = cost / holding
+    v['cost_drag_pct'] = cost_drag
+
+    franking_on = bool(franking_rate and franked and franking_rate > 0 and franked > 0)
+    t = (franking_rate or 0) / 100
+    f = (franked or 0) / 100
+    if franking_on and not (0 < t < 1 and 0 < f <= 1):
+        warnings.append('Franking inputs out of range; franking ignored.')
+        franking_on = False
+    if franking_on and jurisdiction and 'australia' not in jurisdiction.lower():
+        warnings.append('Franking credits are only relevant to Australian tax residents.')
+    if franking_on and holding < 0.25:
+        warnings.append('Holding period under 45 days: franking credits may be denied '
+                        '(45-day holding-period rule).')
+
+    if gross is not None:
+        credit = gross * f * t / (1 - t) if franking_on else 0.0
+        grossed = gross + credit
+        v['net_yield_before_tax_pct'] = gross - cost_drag
+        v['franking_credit_pct'] = credit
+        v['grossed_up_yield_pct'] = grossed
+        v['after_tax_yield_before_costs_pct'] = grossed * (1 - m)
+        v['after_tax_yield_pct'] = grossed * (1 - m) - cost_drag
+        v['cash_per_year'] = capital * gross / 100
+        v['cash_per_month'] = v['cash_per_year'] / 12
+        if payments and payments > 0:
+            v['cash_per_payment'] = v['cash_per_year'] / payments
+        if price is not None:
+            v['units'] = capital / price
+        if cost > 0:
+            v['months_to_recover_costs'] = cost / (gross / 12) if gross > 0 else None
+        else:
+            v['months_to_recover_costs'] = 0.0
+
+    # ---- benchmark ----------------------------------------------------------------
+    bench_name = str(bench.get('name') or '').strip()
+    if bench_rate is None:
+        warnings.append('No cash benchmark rate extracted; comparison with cash skipped.')
+    else:
+        if not 0 <= bench_rate <= 15:
+            warnings.append(f'Cash benchmark rate {bench_rate} % is outside 0–15 %.')
+        url = str(bench.get('url') or '')
+        if not url.startswith('https://'):
+            warnings.append('Cash benchmark has no https source URL.')
+        if looks_like_intro_rate(str(bench.get('conditions') or '') + '. ' + bench_name):
+            warnings.append('Cash benchmark looks like an intro/bonus rate; use an ongoing, '
+                            'unconditional rate.')
+        policy = num(inputs.get('policy_rate_pct'))
+        if policy is not None and bench_rate < policy - POLICY_GAP_PP:
+            prov = inputs.get('_provenance') if isinstance(inputs.get('_provenance'), dict) else {}
+            p = prov.get('policy_rate_pct') if isinstance(prov.get('policy_rate_pct'), dict) else {}
+            warnings.append(f'Cash benchmark {bench_rate:g}% is {policy - bench_rate:.2f} pp below '
+                            f'the policy rate {policy:g}% (as of {p.get("as_of") or "date unknown"}); '
+                            'a higher ongoing cash option may exist.')
+        v['benchmark_rate_pct'] = bench_rate
+        v['benchmark_after_tax_pct'] = bench_rate * (1 - m)
+        if gross is not None:
+            v['excess_before_tax_pp'] = v['net_yield_before_tax_pct'] - bench_rate
+            v['excess_after_tax_pp'] = v['after_tax_yield_pct'] - v['benchmark_after_tax_pct']
+
+    # ---- break-evens (linear payoffs only) ----------------------------------------
+    if short_option:
+        warnings.append('Option-selling payoff: break-even depends on strike/premium; see notes. '
+                        'Break-even prices and the price grid are skipped.')
+    elif gross is not None:
+        v['breakeven_fall_vs_zero_pct'] = v['after_tax_yield_pct'] * holding
+        if price is not None:
+            v['breakeven_price_vs_zero'] = price * (1 - v['breakeven_fall_vs_zero_pct'] / 100)
+        if 'excess_after_tax_pp' in v:
+            v['breakeven_fall_vs_cash_pct'] = v['excess_after_tax_pp'] * holding
+            if price is not None:
+                v['breakeven_price_vs_cash'] = price * (1 - v['breakeven_fall_vs_cash_pct'] / 100)
+
+    # ---- tables -------------------------------------------------------------------
+    tables = []
+    if gross is not None:
+        grossed = v['grossed_up_yield_pct']
+        columns = ['Marginal tax rate', 'After-tax yield after costs %']
+        if bench_rate is not None:
+            columns += ['Cash after tax %', 'Excess over cash after tax (pp)']
+        rows = []
+        for r in rates:
+            ay = grossed * (1 - r) - cost_drag
+            row = [f'{r * 100:.0f}%', _pct(ay)]
+            if bench_rate is not None:
+                row += [_pct(bench_rate * (1 - r)), _pct(ay - bench_rate * (1 - r))]
+            rows.append(row)
+        tables.append({'title': 'Tax-rate sensitivity (after tax; franking refunded in full)',
+                       'columns': columns, 'rows': rows})
+
+        if scenarios:
+            rows = []
+            cash_after = capital * v.get('benchmark_after_tax_pct', 0) / 100
+            for s in scenarios:
+                c = num(s.get('capital_change_pct')) or 0.0
+                i = num(s.get('income_change_pct')) or 0.0
+                income_factor = max(0.0, 1 + i / 100)
+                before = capital * (c + gross * income_factor - cost_drag) / 100
+                after = capital * (c + grossed * (1 - m) * income_factor - cost_drag) / 100
+                row = [str(s.get('name') or 'Scenario')[:80], _pct(c, 1), _pct(i, 1),
+                       _money(before, cur), _money(after, cur)]
+                if bench_rate is not None:
+                    row.append(_money(after - cash_after, cur))
+                rows.append(row)
+            columns = ['Scenario (1 year)', 'Capital change %', 'Income change %',
+                       f'Total return before tax on {_money(capital, cur)}',
+                       f'Total return after tax at {m * 100:.0f}%']
+            if bench_rate is not None:
+                columns.append('After-tax gap to cash')
+            tables.append({'title': 'Stress scenarios (capital losses not tax-deductible)',
+                           'columns': columns, 'rows': rows})
+
+        if not short_option:
+            rows = []
+            for inc in GRID_INCOME_CHANGES:
+                row = [f'Income {inc:+d}%' if inc else 'Income unchanged']
+                for pc in GRID_PRICE_CHANGES:
+                    row.append(_pct(pc + grossed * (1 - m) * (1 + inc / 100) - cost_drag))
+                rows.append(row)
+            tables.append({
+                'title': f'1-year total return % after tax at {m * 100:.0f}% and costs '
+                         '(income change × price change)',
+                'columns': ['Income \\ price'] + [f'Price {p:+d}%' for p in GRID_PRICE_CHANGES],
+                'rows': rows})
+
+    # ---- consistency checks against the model's text -------------------------------
+    income = report.get('income') if isinstance(report.get('income'), dict) else {}
+    stated = [float(x) for x in re.findall(r'(\d+(?:\.\d+)?)\s*%', str(income.get('annualised') or ''))]
+    computed = [v[k] for k in ('gross_yield_trailing_pct', 'gross_yield_run_rate_pct', 'gross_yield_pct',
+                               'net_yield_before_tax_pct', 'grossed_up_yield_pct',
+                               'after_tax_yield_before_costs_pct', 'after_tax_yield_pct') if k in v]
+    if stated and computed and not any(abs(s - c) <= ANNUALISED_TOLERANCE_PP
+                                       for s in stated for c in computed):
+        warnings.append('None of the stated annualised figures (' + ', '.join(f'{s:g}%' for s in stated)
+                        + ') matches a computed yield within 0.15 pp.')
+    excess = v.get('excess_after_tax_pp')
+    reason = str(report.get('verdict_reason') or '')
+    if excess is not None and reason:
+        if excess > 0 and _BELOW.search(reason):
+            warnings.append(f'Verdict reason says the income is below cash, but after tax it is '
+                            f'{excess:+.2f} pp ahead of {bench_name or "the cash benchmark"}.')
+        elif excess < 0 and _ABOVE.search(reason):
+            warnings.append(f'Verdict reason says the income beats cash, but after tax it is '
+                            f'{excess:+.2f} pp behind {bench_name or "the cash benchmark"}.')
+    if excess is not None and excess < 0 and str(report.get('verdict', '')).lower() in {'pursue', 'pilot'}:
+        warnings.append(f'Verdict is {report["verdict"]} although after-tax income is {excess:+.2f} pp '
+                        'below cash.')
+    open_q = report.get('open_questions')
+    if str(report.get('confidence', '')).lower() == 'high' and isinstance(open_q, list) and len(open_q) >= 3:
+        warnings.append(f'Confidence is "high" with {len(open_q)} open questions.')
+
+    # ---- track record vs cash (works without a cash yield) ---------------------------
+    tr_assumptions = []
+    if 'track_record' in inputs and inputs.get('track_record') is not None:
+        tr_assumptions = _track_record(inputs.get('track_record'), v, tables, warnings, m=m,
+                                       rates=rates, bench_rate=bench_rate, cost_drag=cost_drag,
+                                       capital=capital, cur=cur, currency=currency, report=report)
+
+    # ---- display rows --------------------------------------------------------------
+    mt = f'after tax at {m * 100:.0f}%'
+    spec = [
+        ('Gross cash yield (trailing 12m)', 'gross_yield_trailing_pct', '%', 'before tax'),
+        ('Gross cash yield (run-rate)', 'gross_yield_run_rate_pct', '%', 'before tax'),
+        ('Gross cash yield used', 'gross_yield_pct', '%', 'before tax'),
+        ('Cost drag per year', 'cost_drag_pct', '%', 'round trip ÷ holding years'),
+        ('Net yield after costs', 'net_yield_before_tax_pct', '%', 'before tax'),
+        ('Franking credit', 'franking_credit_pct', '%', 'refundable credit'),
+        ('Grossed-up yield', 'grossed_up_yield_pct', '%', 'before tax'),
+        ('Yield after tax, before costs', 'after_tax_yield_before_costs_pct', '%', mt),
+        ('Yield after tax and costs', 'after_tax_yield_pct', '%', mt),
+        (f'Cash benchmark{": " + bench_name if bench_name else ""}', 'benchmark_rate_pct', '%',
+         'before tax'),
+        ('Cash benchmark after tax', 'benchmark_after_tax_pct', '%', mt),
+        ('Excess over cash', 'excess_before_tax_pp', 'pp', 'before tax, after costs'),
+        ('Excess over cash', 'excess_after_tax_pp', 'pp', mt + ', after costs'),
+        ('Price fall that wipes out the income', 'breakeven_fall_vs_zero_pct', '%',
+         f'{mt}, over {holding:g} year(s)'),
+        ('Break-even price vs zero', 'breakeven_price_vs_zero', 'price', mt),
+        ('Price fall that loses the edge over cash', 'breakeven_fall_vs_cash_pct', '%',
+         f'{mt}; negative = price must rise'),
+        ('Break-even price vs cash', 'breakeven_price_vs_cash', 'price', mt),
+        ('Months of income to repay trading costs', 'months_to_recover_costs', 'months',
+         'before-tax cash income'),
+        (f'Units per {_money(capital, cur)}', 'units', 'units', ''),
+        (f'Cash income per year on {_money(capital, cur)}', 'cash_per_year', 'money', 'before tax'),
+        (f'Cash income per month on {_money(capital, cur)}', 'cash_per_month', 'money', 'before tax'),
+        (f'Cash per payment on {_money(capital, cur)}', 'cash_per_payment', 'money', 'before tax'),
+    ]
+    rows = []
+    for label, key, unit, basis in spec:
+        x = v.get(key)
+        if x is None:
+            continue
+        if unit == '%':
+            text = _pct(x) + ' %'
+        elif unit == 'pp':
+            text = f'{x:+.2f} pp'
+        elif unit == 'price':
+            text = f'{cur}{x:,.3f}'
+        elif unit == 'months':
+            text = f'{x:.1f}'
+        elif unit == 'units':
+            text = f'{x:,.0f}'
+        else:
+            text = _money(x, cur)
+        rows.append({'label': label, 'value': text, 'basis': basis})
+
+    assumptions = [
+        f'Single marginal tax rate {m * 100:.0f}% (incl. Medicare levy where relevant); '
+        'tax-rate sensitivity below.',
+        'Trading costs are not tax-deductible; capital losses are not offset against income '
+        '(conservative). Capital-gains tax is not modelled.',
+    ]
+    if franking_on:
+        assumptions.append('Franking credits are refunded in full, even at a 0% tax rate — true only '
+                           'for Australian tax residents who meet the 45-day holding-period rule.')
+    if short_option:
+        assumptions.append('Option-selling payoff is non-linear: losses below the strike are not '
+                           'captured by these figures.')
+    assumptions += tr_assumptions
+
+    return {'values': {k: _round(x) for k, x in v.items()}, 'rows': rows, 'tables': tables,
+            'assumptions': assumptions, 'warnings': warnings, 'inputs': inputs}
+
+
+def _track_record(tr, v, tables, warnings, *, m, rates, bench_rate, cost_drag, capital, cur,
+                  currency, report):
+    """Risk-adjusted, after-tax comparison of one proxy track record with cash.
+
+    Adds `tr_*` values to v and a "Track record vs cash" table to tables; returns extra
+    assumptions. The primary edge is period-matched: the record's return minus cash over
+    the SAME window (put-write/buy-write index returns already include collateral
+    interest, so today's cash rate is the wrong yardstick for a 2007-2026 return)."""
+    if not isinstance(tr, dict):
+        warnings.append('track_record was not an object; track-record figures skipped.')
+        return []
+    name = str(tr.get('name') or '').strip()[:120] or 'unnamed proxy'
+    kind = str(tr.get('kind') or '').strip().lower()
+    tr_currency = str(tr.get('currency') or '').strip().upper()
+    start, end = str(tr.get('start') or '').strip(), str(tr.get('end') or '').strip()
+    r = num(tr.get('annualised_total_return_pct'))
+    vol = num(tr.get('annualised_volatility_pct'))
+    mdd = num(tr.get('max_drawdown_pct'))
+    longest = num(tr.get('longest_drawdown_months'))
+    worst = num(tr.get('worst_calendar_year_pct'))
+    period_cash = num(tr.get('same_period_cash_return_pct'))
+    sharpe_pub = num(tr.get('sharpe_published'))
+    sortino_pub = num(tr.get('sortino_published'))
+    label = f'Track record ({name})'
+
+    # ---- checks on the record itself -------------------------------------------------
+    for key, value in (('annualised_total_return_pct', r), ('annualised_volatility_pct', vol),
+                       ('max_drawdown_pct', mdd), ('same_period_cash_return_pct', period_cash)):
+        if value is not None and 0 < abs(value) < 0.2:
+            warnings.append(f'track_record.{key} = {value} looks like a fraction; *_pct fields are '
+                            'percentage points. Value used as given.')
+    if not str(tr.get('url') or '').startswith('https://'):
+        warnings.append(f'{label} has no https source URL.')
+    if kind in {'backtest', 'mixed'}:
+        warnings.append(f'{label} is a {kind}, not a live record: backtests usually flatter '
+                        'returns and understate costs.')
+    if tr_currency and currency and tr_currency != currency.upper():
+        warnings.append(f'{label} is in {tr_currency}, the investor in {currency.upper()}: '
+                        'currency moves and hedging costs are not included.')
+    if str(tr.get('fees_included')).strip().lower() == 'false':
+        warnings.append(f'{label} excludes fund fees; real returns will be lower.')
+    if mdd is not None and mdd > 0:
+        warnings.append(f'track_record.max_drawdown_pct = {mdd} is positive; treated as −{mdd} %.')
+        mdd = -mdd
+    if mdd is not None and mdd < -100:
+        warnings.append(f'track_record.max_drawdown_pct = {mdd} is below −100 %; drawdown skipped.')
+        mdd = None
+    if mdd == 0:
+        mdd = None
+    if vol is not None and vol <= 0:
+        warnings.append(f'track_record.annualised_volatility_pct = {vol} is not positive; skipped.')
+        vol = None
+    if worst is not None and mdd is not None and worst < mdd - 0.5:
+        warnings.append(f'Worst calendar year {worst:+.1f} % is deeper than the maximum drawdown '
+                        f'{mdd:+.1f} %; one of the extracted figures is wrong.')
+    a, b = _month_index(start), _month_index(end)
+    years = (b - a + 1) / 12 if a is not None and b is not None and b >= a else None
+    if years is None:
+        warnings.append(f'{label} has no usable start/end (YYYY-MM); length and crisis '
+                        'coverage unknown.')
+    else:
+        v['tr_years'] = years
+        if years < TRACK_RECORD_MIN_YEARS:
+            warnings.append(f'{label} covers only {years:.1f} years (< {TRACK_RECORD_MIN_YEARS}).')
+        missed = [c for c, s, e in _CRISES if not (a <= s and b >= e)]
+        if missed:
+            warnings.append(f'{label} does not cover the {", ".join(missed)} stress period(s).')
+    if r is None:
+        warnings.append(f'{label}: annualised total return unknown; edge over cash skipped.')
+    if period_cash is not None and not 0 <= period_cash <= 15:
+        warnings.append(f'track_record.same_period_cash_return_pct {period_cash} % is outside 0–15 %.')
+
+    # ---- figures ---------------------------------------------------------------------
+    cash_ref = period_cash
+    if period_cash is None and bench_rate is not None and r is not None:
+        cash_ref = bench_rate
+        warnings.append('Same-period cash return unknown: the track-record edge compares a '
+                        "historical return with today's cash rate and may be biased.")
+    if r is not None:
+        r_net = r - cost_drag
+        v['tr_return_pct'] = r
+        v['tr_return_net_pct'] = r_net
+        v['tr_after_tax_return_pct'] = _after_tax(r_net, m)
+        if cash_ref is not None:
+            excess = r_net - cash_ref
+            v['tr_excess_vs_period_cash_pp'] = excess
+            v['tr_excess_after_tax_pp'] = _after_tax(excess, m)
+        if period_cash is not None and bench_rate is not None:
+            fwd = bench_rate + (r_net - period_cash)
+            v['tr_forward_return_est_pct'] = fwd
+            v['tr_forward_excess_after_tax_pp'] = _after_tax(fwd, m) - _after_tax(bench_rate, m)
+        if mdd is not None:
+            v['tr_return_to_drawdown'] = r / abs(mdd)
+        if vol is not None and cash_ref is not None:
+            v['tr_sharpe'] = (r - cash_ref) / vol
+            if period_cash is None:
+                warnings.append("tr_sharpe uses today's cash rate, not same-period cash.")
+            elif sharpe_pub is not None and abs(v['tr_sharpe'] - sharpe_pub) > SHARPE_TOLERANCE:
+                warnings.append(f'Computed Sharpe {v["tr_sharpe"]:.2f} differs from the published '
+                                f'{sharpe_pub:.2f} by more than {SHARPE_TOLERANCE}: check the '
+                                'extracted return, volatility, cash and period.')
+        if vol is not None:
+            mu = r + vol * vol / 200  # arithmetic mean ≈ geometric + σ²/2 (in pp)
+            v['tr_arithmetic_mean_est_pct'] = mu
+            v['tr_prob_negative_year_pct'] = _phi(-mu / vol) * 100
+            if cash_ref is not None:
+                v['tr_prob_below_cash_year_pct'] = _phi(-(mu - cash_ref) / vol) * 100
+    edge = v.get('tr_excess_after_tax_pp')
+    if mdd is not None:
+        v['tr_max_drawdown_pct'] = mdd
+        v['tr_mdd_loss_on_capital'] = capital * mdd / 100
+        if edge is not None and edge > 0:
+            v['tr_years_of_edge_to_repay_mdd'] = abs(mdd) / edge
+    for key, value in (('tr_volatility_pct', vol), ('tr_worst_calendar_year_pct', worst),
+                       ('tr_longest_drawdown_months', longest), ('tr_period_cash_pct', period_cash),
+                       ('tr_sharpe_published', sharpe_pub), ('tr_sortino_published', sortino_pub)):
+        if value is not None:
+            v[key] = value
+
+    # ---- verdict checks --------------------------------------------------------------
+    verdict = str(report.get('verdict', '')).lower()
+    if verdict in {'pursue', 'pilot'}:
+        if edge is not None and edge < 0:
+            warnings.append(f'Verdict is {verdict} although {name} trailed cash by {edge:+.2f} pp '
+                            'a year after tax.')
+        repay = v.get('tr_years_of_edge_to_repay_mdd')
+        if mdd is not None and edge is not None and (repay is None or repay > MAX_REPAY_YEARS_FOR_PURSUE):
+            text = 'never (no edge over cash)' if repay is None else f'{repay:.1f} years'
+            warnings.append(f'Verdict is {verdict} although repaying the {mdd:+.1f} % maximum '
+                            f'drawdown from the after-tax edge over cash takes {text}.')
+
+    # ---- table -----------------------------------------------------------------------
+    mt = f'after tax at {m * 100:.0f}%'
+    cash_basis = 'same-period cash' if period_cash is not None else "today's cash rate (biased)"
+    period = f'{start or "?"} to {end or "?"}' + (f' ({years:.1f} y)' if years else '')
+    rows = [['Proxy', name, f'{kind or "kind unknown"}, {tr_currency or "currency unknown"}'],
+            ['Period', period, '']]
+
+    def add(text, key, fmt, basis):
+        x = v.get(key)
+        if x is not None:
+            rows.append([text, fmt(x), basis])
+
+    pct = lambda x: _pct(x) + ' %'
+    pp = lambda x: f'{x:+.2f} pp'
+    add('Annualised total return', 'tr_return_pct', pct, 'after fund fees, before tax')
+    add('Return after own trading costs', 'tr_return_net_pct', pct, 'before tax')
+    add('Return after costs and tax', 'tr_after_tax_return_pct', pct, mt + '; losses untaxed')
+    add('Cash over the same period', 'tr_period_cash_pct', pct, 'T-bill / cash, record currency')
+    add('Excess over cash', 'tr_excess_vs_period_cash_pp', pp, 'before tax, vs ' + cash_basis)
+    add('Excess over cash', 'tr_excess_after_tax_pp', pp, mt + ', vs ' + cash_basis)
+    add("Forward estimate (premium + today's cash)", 'tr_forward_return_est_pct', pct,
+        "historical premium over cash added to today's cash rate; not a forecast")
+    add('Forward estimate: excess over cash', 'tr_forward_excess_after_tax_pp', pp, mt)
+    add('Maximum drawdown', 'tr_max_drawdown_pct', pct, 'peak to trough')
+    add(f'Maximum drawdown on {_money(capital, cur)}', 'tr_mdd_loss_on_capital',
+        lambda x: _money(x, cur), 'same drawdown today')
+    add('Longest drawdown', 'tr_longest_drawdown_months', lambda x: f'{x:.0f} months',
+        'time under water, published')
+    if mdd is not None and edge is not None:
+        repay = v.get('tr_years_of_edge_to_repay_mdd')
+        rows.append(['Years of after-tax edge to repay the max drawdown',
+                     'never (no edge over cash)' if repay is None else f'{repay:.1f}',
+                     '|max drawdown| ÷ after-tax excess'])
+    add('Return per unit of drawdown', 'tr_return_to_drawdown', lambda x: f'{x:.2f}',
+        'annual return ÷ |max drawdown| (Calmar/MAR)')
+    add('Worst calendar year', 'tr_worst_calendar_year_pct', pct, 'actual')
+    add('Volatility', 'tr_volatility_pct', pct, 'annualised')
+    add('Sharpe ratio (computed)', 'tr_sharpe', lambda x: f'{x:.2f}',
+        '(return − cash) ÷ volatility, vs ' + cash_basis)
+    add('Sharpe ratio (published)', 'tr_sharpe_published', lambda x: f'{x:.2f}', 'as published')
+    add('Sortino ratio (published)', 'tr_sortino_published', lambda x: f'{x:.2f}', 'as published')
+    approx = 'normal approximation; understates option/credit tails — see worst year and drawdown'
+    add('Chance of a losing year', 'tr_prob_negative_year_pct', lambda x: f'{x:.0f} %', approx)
+    add('Chance of a year below cash', 'tr_prob_below_cash_year_pct', lambda x: f'{x:.0f} %', approx)
+    tables.append({'title': f'Track record vs cash: {name}', 'columns': ['Measure', 'Value', 'Basis'],
+                   'rows': rows})
+
+    if r is not None and cash_ref is not None:
+        srows = []
+        for rate in rates:
+            e = _after_tax(r - cost_drag - cash_ref, rate)
+            row = [f'{rate * 100:.0f}%', _pct(e)]
+            if mdd is not None:
+                row.append(f'{abs(mdd) / e:.1f}' if e > 0 else 'never')
+            srows.append(row)
+        columns = ['Marginal tax rate', 'After-tax excess over cash (pp)']
+        if mdd is not None:
+            columns.append('Years to repay max drawdown')
+        tables.append({'title': f'Track record: tax-rate sensitivity ({cash_basis})',
+                       'columns': columns, 'rows': srows})
+
+    return [
+        f'Track record ({name}) is a proxy: its history may differ from the proposed '
+        'implementation (strikes, currency, fees, period). Past returns are not a forecast.',
+        'Track-record return is taxed in full at the marginal rate when positive (no CGT '
+        'discount, no timing benefit); negative returns get no tax credit. The same rule '
+        'applies to the excess over cash.',
+        'The edge over cash uses cash over the SAME period as the record; put-write and '
+        'buy-write index returns already include their T-bill collateral interest.',
+        'Loss probabilities use a normal distribution with arithmetic mean ≈ annualised '
+        'return + volatility²/2; they understate fat tails of option and credit strategies.',
+    ]
+
+
+def _cell(text):
+    return str(text).replace('|', '/').replace('\n', ' ')
+
+
+def markdown_lines(metrics):
+    """The report section "Key numbers (computed)" as Markdown lines."""
+    if not isinstance(metrics, dict):
+        return []
+    out = ['## Key numbers (computed)', '',
+           '_Calculated deterministically from the extracted inputs below; see docs/metrics.md._', '']
+    rows = metrics.get('rows') or []
+    if rows:
+        out += ['| Measure | Value | Basis |', '|---|---|---|']
+        out += [f'| {_cell(r["label"])} | {_cell(r["value"])} | {_cell(r["basis"])} |' for r in rows]
+    else:
+        out.append('No figures could be computed.')
+    for table in metrics.get('tables') or []:
+        out += ['', f'**{_cell(table["title"])}**', '',
+                '| ' + ' | '.join(_cell(c) for c in table['columns']) + ' |',
+                '|' + '---|' * len(table['columns'])]
+        out += ['| ' + ' | '.join(_cell(c) for c in row) + ' |' for row in table['rows']]
+    if metrics.get('assumptions'):
+        out += ['', '**Assumptions**'] + [f'- {a}' for a in metrics['assumptions']]
+    if metrics.get('warnings'):
+        out += ['', '**Checks**'] + [f'- ⚠ {w}' for w in metrics['warnings']]
+    raw_inputs = metrics.get('inputs') if isinstance(metrics.get('inputs'), dict) else {}
+    prov = raw_inputs.get('_provenance')
+    if isinstance(prov, dict) and prov:
+        out += ['', '**Figure sources** (key-figures check)']
+        for key, p in prov.items():
+            if isinstance(p, dict):
+                out.append(f'- `{key}` = {_cell(p.get("value"))}: '
+                           f'{_cell(p.get("source") or "no source")} (as of {_cell(p.get("as_of") or "?")})')
+    inputs = {k: x for k, x in raw_inputs.items() if not str(k).startswith('_')}
+    if inputs:
+        out += ['', '**Extracted inputs**']
+        for key, value in inputs.items():
+            if isinstance(value, dict):
+                value = ', '.join(f'{k}: {x}' for k, x in value.items())
+            elif isinstance(value, list):
+                value = '; '.join(', '.join(f'{k}: {x}' for k, x in s.items()) if isinstance(s, dict)
+                                  else str(s) for s in value)
+            out.append(f'- `{key}`: {_cell(value)}')
+    return out

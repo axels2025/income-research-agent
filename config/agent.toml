@@ -1,0 +1,77 @@
+# Non-secret configuration. The Codex API key comes from OPENAI_API_KEY in the
+# environment or macOS Keychain, never from this file.
+
+[profile]
+# Used in every prompt; the tax/requirements stage is researched for this jurisdiction.
+jurisdiction = "Australia"
+currency = "AUD"
+risk_tolerance = "conservative — capital preservation first, accept lower income for lower risk"
+goal = "Reliable monthly or quarterly income streams"
+capital = "Not specified (state examples per AUD 100k)"
+constraints = [
+  "Prefer liquid strategies that can be exited within a month; fixed-term bank deposits of up to 12 months are acceptable",
+  "Must be implementable by a private investor: directly with an Australian bank (deposits) or through a mainstream broker (e.g. Interactive Brokers)",
+]
+# Assumed incl. Medicare levy; used only for after-tax comparisons in the computed key numbers.
+marginal_tax_rate = 0.32
+tax_rates_for_sensitivity = [0.0, 0.32, 0.47]
+
+[runtime]
+backend = "codex"            # codex | none
+web_search = true            # use Codex live web search; falls back to news/RSS if unavailable
+interval_seconds = 300       # worker wake-up interval
+discovery_hours = 8          # new discovery run 3× a day (or on request)
+max_model_calls_per_day = 0  # 0 = no daily cap; one idea needs 7 calls (6 research stages + summary)
+max_attempts = 3
+lease_seconds = 1800          # must exceed discovery_timeout_seconds
+max_ideas_per_discovery = 8
+feed_items_per_query = 6
+max_output_tokens = 8000
+
+[discovery]
+seed_ideas = [
+  "Selling cash-secured (or very conservatively sized naked) puts on broad index ETFs for roughly 1-2% per month",
+  "Bank-issued structured products with a fixed coupon of around 8-10% a year, e.g. Deutsche Bank (X-markets) reverse convertibles / express certificates, and bank AT1 capital notes",
+  "Rules-based trading systems that pay out monthly, e.g. systematic option-premium selling, trend following or mean reversion with a written rule set",
+]
+# Always on the list, researched first and shown at the top: the low-risk reference
+# every other idea has to beat.
+baseline_ideas = [
+  "Australian term deposits: best 3-12 month rates with monthly or quarterly interest (government-guaranteed to A$250k per bank)",
+]
+themes = [
+  "options income (puts, covered calls, wheel, spreads)",
+  "monthly-distribution ETFs and listed investment companies",
+  "dividend and franking-credit income",
+  "hybrids, bonds, term deposits and treasury ladders",
+  "private credit and mortgage funds",
+  "REITs and infrastructure",
+  "rules-based trading systems (systematic option selling, trend following, mean reversion, carry) judged on live or out-of-sample results",
+  "structured products and bank capital: reverse convertibles, express/autocallable certificates, AT1 notes",
+]
+# Google News RSS searches (last 90 days) feeding discovery and fallback research.
+queries = [
+  "cash secured put income strategy",
+  "covered call ETF monthly income",
+  "options wheel strategy monthly income",
+  "monthly dividend ETF yield",
+  "private credit fund monthly distribution",
+  "ASX hybrid securities yield",
+  "franking credits income investing",
+  "bond ladder income 2026",
+  "REIT monthly dividend",
+  "put writing index CBOE PUT returns",
+  "systematic trading strategy monthly income live track record",
+  "reverse convertible express certificate coupon",
+  "best term deposit rates Australia",
+]
+# Optional extra RSS/Atom feeds (https only). Reddit RSS rate-limits automated
+# readers (HTTP 429), so forums are left to the model's web search.
+feeds = []
+
+[notify]
+# Telegram: run `./agent telegram-setup` once (bot token in the Keychain).
+per_idea = true          # a message when an idea's executive summary is ready...
+per_idea_verdicts = ["pursue", "pilot"]  # ...but only for these verdicts (add "watch" or "avoid" for more)
+daily_digest = true      # one summary message per day
+daily_digest_hour = 8    # local time; sent on the first worker tick after this hour

@@ -1,6 +1,7 @@
 """Offline tests: fake model and fake feeds; no network, no credentials."""
 
 import time
+from datetime import date, timedelta
 import errno
 import io
 import json
@@ -628,6 +629,91 @@ def figures_text(**changes):
     data = json.loads(json.dumps(FIGURES))
     data.update(changes)
     return '```json\n' + json.dumps(data) + '\n```'
+
+
+class TestSecondaryClose(unittest.TestCase):
+    def setUp(self):
+        self.today = date.today().isoformat()
+        obs = dict(value=282.70, security='NYSE:MCD', currency='USD',
+                   basis='unadjusted_close', source='https://finance.yahoo.com/MCD',
+                   as_of=self.today)
+        self.price = dict(obs, tier='secondary', **{'second_' + k: v for k, v in obs.items()})
+        self.price.update(second_value=282.71, second_source='https://stockanalysis.com/MCD')
+
+    def calculate(self, price):
+        evidence = dict(source='https://issuer.example/data', as_of=self.today)
+        data = dict(price=price, quote_currency='USD', income_currency='USD',
+                    income_per_unit_run_rate_annual=dict(evidence, value=7.72),
+                    income_per_unit_trailing_12m=dict(evidence, value=7.5),
+                    cash_benchmark=dict(evidence, name='Savings', rate_pct=5.55),
+                    quote_units_per_profile_currency=dict(evidence, pair='USD per AUD', value=.65))
+        backend = FakeBackend(figures_note=json.dumps(data),
+                              summary={'metrics_inputs': {'capital': 100000, 'price': 282.71}})
+        figures = research.parse_figures(backend.complete('', 'Research stage: Key figures check').text)
+        instructions, prompt = research.summary_prompt({'title': 'MCD'}, [], figures)
+        answer = backend.complete(instructions, prompt)
+        profile = dict(currency='AUD', marginal_tax_rate=.32)
+        return research.parse_summary(answer.text, [], profile, {'title': 'MCD'}, figures)['metrics']
+
+    def test_mcd(self):
+        result = self.calculate(self.price)
+        values = result['values']
+        self.assertAlmostEqual(values['gross_yield_run_rate_pct'], 2.73, places=2)
+        self.assertAlmostEqual(values['gross_yield_trailing_pct'], 7.5 / 282.71 * 100, places=3)
+        self.assertAlmostEqual(values['after_tax_yield_pct'], 1.86, places=2)
+        self.assertAlmostEqual(values['excess_after_tax_pp'] * 1000, -1917, delta=1)
+        self.assertAlmostEqual(values['units'], 65000 / 282.71, places=3)
+        self.assertIn('breakeven_price_vs_cash', values)
+        self.assertTrue(result['tables'])
+        checks = ' '.join(result['warnings'])
+        self.assertNotIn('Gross cash yield unknown', checks)
+        self.assertIn('upstream feed', checks)
+        for key in ('source', 'second_source'):
+            self.assertIn(self.price[key], checks)
+        inputs = result['inputs']
+        price = inputs['_provenance']['price']
+        self.assertEqual(price['tier'], 'secondary')
+        self.assertEqual(price['second_value'], 282.70)
+        self.assertEqual(price['second_source'], self.price['source'])
+        duration = dict(kind='effective', instrument='bond_fund', ticker='MCD', years=5,
+                        source=price['source'], as_of=self.today)
+        self.assertIsNone(research._bond_duration(duration, {'title': 'MCD'}, inputs))
+
+    def test_rejections(self):
+        cases = [({'second_source': 'https://au.finance.yahoo.com/MCD'}, 'distinct'),
+                 ({'second_source': 'http://other.com'}, 'https'),
+                 ({'second_as_of': '2001-01-01'}, 'dates differ'),
+                 ({'second_basis': 'Adj Close'}, 'unadjusted'),
+                 ({'basis': 'intraday'}, 'unadjusted'),
+                 ({'second_security': 'ASX:MCD'}, 'security'),
+                 ({'second_currency': 'AUD'}, 'currency'),
+                 ({'second_value': 290}, 'tolerance'),
+                 ({'value': 0}, 'positive'), ({'second_value': float('inf')}, 'finite')]
+        for offset in (-8, 1):
+            day = (date.today() + timedelta(days=offset)).isoformat()
+            cases.append((dict(as_of=day, second_as_of=day), 'stale'))
+        cases.extend(({k: None}, 'missing') for k in self.price if k.startswith('second_'))
+        for changes, reason in cases:
+            with self.subTest(changes=changes):
+                result = self.calculate(dict(self.price, **changes))
+                self.assertIsNone(result['inputs'].get('price'))
+                checks = ' '.join(result['warnings'])
+                self.assertIn(reason, checks)
+                if reason == 'tolerance':
+                    for part in ('290', '282.7', 'finance.yahoo.com', 'stockanalysis.com'):
+                        self.assertIn(part, checks)
+
+    def test_boundaries_and_legacy(self):
+        day = (date.today() - timedelta(days=7)).isoformat()
+        for low, high in [(100, 100.5), (1, 1.02)]:
+            price = dict(self.price, value=high, second_value=low, as_of=day, second_as_of=day,
+                         source='https://marketindex.com.au/a', second_source='https://asx.com.au/a')
+            self.assertEqual(self.calculate(price)['inputs']['price'], high)
+        legacy = dict(value=100, source='https://issuer.example/nav', as_of='2020-01')
+        parsed = research.parse_figures(json.dumps(dict(price=legacy)))
+        self.assertEqual(parsed['fields']['price'], dict(legacy, note=''))
+        primary = dict(legacy, tier='primary', second_value=200)
+        self.assertEqual(research.parse_figures(json.dumps(dict(price=primary))), parsed)
 
 
 class TestFigures(unittest.TestCase):

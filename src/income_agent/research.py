@@ -1,6 +1,8 @@
 """Prompts, research stages, response parsing and report rendering."""
 
 from datetime import date
+from decimal import Decimal
+from urllib.parse import urlsplit
 import json
 import re
 
@@ -81,6 +83,14 @@ STEPS = [
         'Units: percentages as percentage points (4.85, not 0.0485); money per unit in the '
         'quote currency in dollars, not cents (0.0812, not 8.12).\n'
         '- price: latest unit price or NAV, with its date.\n'
+        'Add tier "primary" to price when sourced directly. Sole exception to the aggregator '
+        'rule: only for the latest unadjusted closing price of an exchange-listed security '
+        'when no exchange or issuer page shows a dated close, use tier "secondary". '
+        'Never use Adj Close, intraday quotes or conflicting primary evidence. Inside price '
+        'give value (number), source (https), as_of (YYYY-MM-DD), security (exchange:ticker), '
+        'currency (ISO matching quote_currency), basis ("unadjusted_close") and repeat all six '
+        'with second_ prefixes for a different vendor domain. Cite both actual observations '
+        'for the same listing, currency and trading date within the last seven days.\n'
         '- Only for conventional unleveraged bond funds, include top-level duration from '
         'the same issuer product page as NAV, within 31 days of today and NAV date. '
         'Use {"kind":"effective","instrument":"bond_fund","ticker":"ticker in idea title",'
@@ -319,6 +329,59 @@ def parse_figures(text):
         return {}
 
 
+def _vendor_domain(url):
+    """Approximate registrable domain, including common country-code suffixes."""
+    try:
+        parts = urlsplit(_https(url))
+        if parts.username is not None or parts.port not in (None, 443):
+            return ''
+        host = (parts.hostname or '').rstrip('.')
+    except ValueError:
+        return ''
+    if not re.fullmatch(r'(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}', host):
+        return ''
+    labels = host.split('.')
+    suffixes = {'com', 'net', 'org', 'co', 'gov', 'edu', 'asn', 'id'}
+    size = 3 if len(labels[-1]) == 2 and labels[-2] in suffixes else 2
+    return '.'.join(labels[-size:]) if len(labels) >= size else ''
+
+
+def _secondary_close(raw, quote):
+    keys = ('value', 'source', 'as_of', 'security', 'currency', 'basis')
+    a, b = [{k: raw.get(prefix + k) for k in keys} for prefix in ('', 'second_')]
+    if any(v is None or v == '' for obs in (a, b) for v in obs.values()):
+        return None, 'missing one or more fields for two vendors'
+    domains = [_vendor_domain(obs['source']) for obs in (a, b)]
+    if not all(domains) or domains[0] == domains[1]:
+        return None, 'requires distinct https vendor domains'
+    if a['as_of'] != b['as_of']:
+        return None, 'dates differ'
+    try:
+        day = date.fromisoformat(str(a['as_of']))
+    except ValueError:
+        return None, 'invalid closing date'
+    if day.isoformat() != a['as_of'] or not 0 <= (date.today() - day).days <= 7:
+        return None, 'future or stale closing date (maximum age 7 days)'
+    if a['security'] != b['security'] or not re.fullmatch(r'[^:\s]+:[^:\s]+', str(a['security'])):
+        return None, 'security or exchange mismatch'
+    if a['currency'] != b['currency'] or not re.fullmatch('[A-Z]{3}', str(a['currency'])) or (
+            quote is not None and quote != a['currency']):
+        return None, 'currency mismatch'
+    if any(obs['basis'] != 'unadjusted_close' for obs in (a, b)):
+        return None, 'requires unadjusted closes'
+    for obs in (a, b):
+        value = obs['value']
+        if type(value) not in (int, float) or not 0 < value < float('inf'):
+            return None, 'requires positive finite prices'
+    if b['value'] > a['value']:
+        a, b = b, a
+    high, low = (Decimal(str(obs['value'])) for obs in (a, b))
+    floor = Decimal('0.02') if a['currency'] == 'USD' else Decimal(0)
+    if high - low > max(floor, low * Decimal('0.005')):
+        return None, (f'exceeds tolerance: {high} ({a["source"]}) vs {low} ({b["source"]})')
+    return dict(a, tier='secondary', **{'second_' + k: v for k, v in b.items()}), ''
+
+
 def _parse_figures(text):
     data = extract_json(str(text or ''))
     fields, warnings = {}, []
@@ -329,6 +392,17 @@ def _parse_figures(text):
 
     for key in FIGURE_FIELDS:
         raw = data.get(key)
+        if key == 'price' and isinstance(raw, dict) and raw.get('tier', 'primary') != 'primary':
+            if raw['tier'] != 'secondary':
+                drop(key, 'has unknown tier')
+                continue
+            item, reason = _secondary_close(raw, data.get('quote_currency'))
+            if reason:
+                drop(key, reason)
+            else:
+                fields[key] = item
+                data['quote_currency'] = item['currency']
+            continue
         value = _value(raw)
         if value is None:
             continue
@@ -359,6 +433,10 @@ def _parse_figures(text):
              f'sums {t12["count"]:g} declarations but payments_per_year is {payments:g} '
              '(double-counted or missing payout?)')
     out = {'fields': fields}
+    raw_price = data.get('price')
+    if isinstance(raw_price, dict) and raw_price.get('tier', 'primary') != 'primary' and price is None:
+        out['price_rejected'] = True
+        fields.pop('gross_cash_yield_pct', None)
     if isinstance(data.get('duration'), dict):
         out['duration'] = data['duration']
     for key in ('quote_currency', 'income_currency', 'quote_units_per_profile_currency'):
@@ -424,6 +502,9 @@ def merge_figures(inputs, figures):
     warnings = [str(w) for w in (figures.get('warnings') or []) + (figures.get('discrepancies') or [])]
     own = inputs.get('input_sources') if isinstance(inputs.get('input_sources'), dict) else {}
     prov = {}
+    if figures.get('price_rejected'):
+        inputs['price'] = None
+        inputs['gross_cash_yield_pct'] = None
 
     def usable(source, as_of, key):
         if source and as_of:
@@ -436,6 +517,18 @@ def merge_figures(inputs, figures):
             continue
         fv, sv, s_src = item['value'], metrics.num(inputs.get(key)), _https(own.get(key))
         where = f'{item["source"]}, as of {item["as_of"]}'
+        if key == 'price' and item.get('tier') == 'secondary':
+            if sv is not None and s_src and s_src not in (item['source'], item['second_source']):
+                warnings.append('Summary cites another price source. Secondary close omitted.')
+                continue
+            inputs[key] = fv
+            prov[key] = dict(item)
+            warnings.append(
+                f'Secondary price {item["currency"]} {fv} from two market-data vendors on '
+                f'{item["as_of"]} ({item["source"]}, {item["second_value"]} at '
+                f'{item["second_source"]}). Not confirmed on an exchange or issuer page. '
+                'Vendors may share an upstream feed.')
+            continue
         if sv is not None and s_src:
             if _differs(sv, fv):
                 warnings.append(f'{key}: summary value {sv:g} ({s_src}) differs from key figure '
@@ -600,7 +693,10 @@ def summary_prompt(idea, notes, figures=None):
         "record's currency, not today's rate (put-write and buy-write index returns already "
         'include collateral interest); null when unknown, never estimate; set track_record '
         'to null if the notes name no record.\n'
-        + ('Rules for key_figures: <key_figures> holds figures verified with a primary source '
+        + ('Rules for key_figures: A secondary price is the higher of two vendor closes. '
+           'Label it secondary, cite both vendors and never claim exchange confirmation. '
+           'Without a key price do not present a price-derived yield as verified. '
+           'Otherwise <key_figures> holds figures verified with a primary source '
            'and a date. Copy metrics_inputs (price, income per unit, payments, costs, '
            'cash_benchmark, track_record) from key_figures first; a figure there with a source '
            'is not "unknown", so do not list it as an open question. A declared payout whose '
@@ -658,6 +754,8 @@ def _bond_duration(observation, idea, inputs):
             rf'\b{re.escape(ticker)}\b', title):
         return None
     price = inputs.get('_provenance', {}).get('price', {})
+    if price.get('tier') == 'secondary':
+        return None
     source = _https(d.get('source'))
     if source != price.get('source') or not re.fullmatch(r'https://[\w.-]+\.[a-zA-Z]+/[^\s]+', source):
         return None

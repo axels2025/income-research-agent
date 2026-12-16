@@ -6,6 +6,8 @@ passed to Codex as CODEX_API_KEY and is never included in prompts or logs.
 
 from dataclasses import dataclass, field
 import os
+import re
+import time
 from pathlib import Path
 import shutil
 import subprocess
@@ -18,6 +20,22 @@ class ModelBlocked(RuntimeError):
 
 class ModelError(RuntimeError):
     """Transient or unexpected model failure; retry is reasonable."""
+
+
+class ModelTimeoutError(ModelError):
+    """Codex exceeded the configured subprocess deadline."""
+
+
+def _timeout_tail(exc, key):
+    output = exc.stderr or exc.stdout or ''
+    if isinstance(output, bytes):
+        output = output.decode('utf-8', errors='replace')
+    # Scrub before truncating so a cut through a credential cannot expose its suffix.
+    output = output.replace(key, '[redacted]')
+    output = re.sub(r'(?i)sk-\S+|[\w+/=-]{32,}', '[redacted]', output)
+    sensitive = re.compile(r'(?i)key|token|secret|password|authorization|bearer|cookie|'
+                           r'private|\b\w+\s*=')
+    return ' '.join(line for line in output.splitlines() if not sensitive.search(line))[-300:]
 
 
 class WebSearchUnavailable(ModelError):
@@ -83,13 +101,20 @@ class CodexBackend:
                 '<instructions>\n' + instructions + '\n</instructions>\n\n'
                 '<research_request>\n' + prompt + '\n</research_request>'
             )
+            started = time.monotonic()
             try:
                 result = subprocess.run(
                     command, input=request_text, cwd=temp, env=env,
                     capture_output=True, text=True, timeout=timeout or self.timeout,
                 )
             except subprocess.TimeoutExpired as exc:
-                raise ModelError(f'Codex research call timed out after {(timeout or self.timeout) // 60} min') from exc
+                elapsed = time.monotonic() - started
+                limit = timeout or self.timeout
+                tail = _timeout_tail(exc, key)
+                raise ModelTimeoutError(
+                    f'Codex research call timed out after {limit // 60} min '
+                    f'(elapsed {elapsed:.1f}s, timeout {limit}s)' + (f' — {tail}' if tail else '')
+                ) from None
             except OSError as exc:
                 raise ModelBlocked(f'Could not start Codex CLI: {exc.strerror or "execution failed"}') from exc
 

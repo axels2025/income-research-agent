@@ -227,6 +227,28 @@ class TestQualityOnDashboard(Base):
 
 
 class TestDiscoveryRequests(Base):
+    def test_timeout_diagnostics_follow_normal_retry_path(self):
+        backend = llm.CodexBackend(self.config['runtime'])
+        worker = self.worker(backend)
+        failure = llm.subprocess.TimeoutExpired('codex', 1500, stderr=(
+            b'waiting ' * 60 + b'fake-value sk-example\nAuthorization: Bearer hidden\nsearch stalled'))
+        with mock.patch.object(llm, 'codex_config', return_value=('fake-value', [])), \
+             mock.patch.object(llm.subprocess, 'run', side_effect=failure) as run:
+            worker.tick(max_tasks=1)
+            self.assertEqual(run.call_count, 1)
+            failure.stderr = None
+            failure.output = 'stdout fallback'
+            with self.assertRaisesRegex(llm.ModelTimeoutError, 'stdout fallback'):
+                backend.complete('', '')
+        self.assertEqual(calls_today(self.db), 1)
+        msg = self.db.execute("SELECT message FROM events WHERE kind='retry'").fetchone()[0]
+        self.assertIn('elapsed ', msg)
+        self.assertIn('timeout 1500s', msg)
+        self.assertIn('search stalled', msg)
+        self.assertLessEqual(len(msg.split(' — ')[1].split(' (retry')[0]), 300)
+        for secret in ('fake-value', 'sk-example', 'hidden'):
+            self.assertNotIn(secret, msg)
+
     def test_repeat_clicks_queue_one_run_and_status_reports_it(self):
         from income_agent.dashboard import control, discovery_status
         w = self.worker()

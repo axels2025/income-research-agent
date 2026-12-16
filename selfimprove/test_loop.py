@@ -231,6 +231,40 @@ class TestHealth(unittest.TestCase):
                         VALUES(?,?,?,?,?)""", (status, kind, error, started, started))
         self.db.commit()
 
+    def add_task(self, kind, status, idea=None, age=10):
+        at = loop.time.time() - age
+        return self.db.execute("""INSERT INTO tasks
+            (kind,title,dedupe_key,payload,status,idea_id,created_at,updated_at,lease_until)
+            VALUES(?, 'test', hex(randomblob(8)), '{}', ?, ?, ?, ?, ?)""",
+            (kind, status, idea, at, at, at)).lastrowid
+
+    def test_discovery_recovery_is_informational(self):
+        self.add_task('discover', 'failed')
+        self.add_task('discover', 'blocked')
+        self.add_task('discover', 'complete', age=1)
+        problems, report = loop.health_report(self.db)
+        self.assertEqual(problems, [])
+        self.assertIn('## Superseded tasks', report)
+        self.assertIn('Task 1 (discover, failed)', report)
+        self.assertIn('Task 2 (discover, blocked)', report)
+        self.assertIsNone(self.sup.repair_job(self.db))
+
+    def test_unresolved_and_stuck_tasks_keep_signatures(self):
+        self.add_task('discover', 'failed')
+        self.add_task('discover', 'complete', age=20)
+        self.add_task('research', 'failed', 1)
+        self.add_task('research', 'complete', 2, age=1)
+        self.add_task('summarize', 'blocked', 1)
+        self.add_task('summarize', 'complete', 2, age=1)
+        self.add_task('research', 'running', 2, age=900)
+        self.add_task('research', 'complete', 2, age=1)
+        self.assertEqual([s for s, _ in loop.health_report(self.db)[0]],
+                         ['task:1:failed', 'task:3:failed', 'task:5:blocked', 'task:7:running'])
+        self.add_task('research', 'complete', 1, age=1)
+        self.add_task('summarize', 'complete', 1, age=1)
+        self.assertEqual([s for s, _ in loop.health_report(self.db)[0]],
+                         ['task:1:failed', 'task:7:running'])
+
     def test_healthy_run_has_no_problems(self):
         self.add_cycle('kept')
         problems, text = loop.health_report(self.db)

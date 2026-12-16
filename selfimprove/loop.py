@@ -424,14 +424,24 @@ def health_report(db, crashes=(), now=None):
                          f'  Its files are in {cycle_dir} ({", ".join(files) or "none"}).'))
     since = now - 24 * 3600
     try:
-        tasks = db.execute("""SELECT id,kind,title,status,attempts,error,idea_id,lease_until FROM tasks
+        tasks = db.execute("""SELECT t.id,t.kind,t.title,t.status,t.attempts,t.error,t.idea_id,
+            (SELECT min(s.id) FROM tasks s
+             WHERE s.id > t.id AND s.updated_at > t.updated_at
+               AND s.kind = t.kind AND s.status = 'complete'
+               AND (t.kind NOT IN ('research','summarize') OR s.idea_id = t.idea_id)
+            ) AS successor FROM tasks t
             WHERE (status IN ('failed','blocked') AND updated_at>=?)
                OR (status='running' AND lease_until<?) ORDER BY id""", (since, now - 600)).fetchall()
         heartbeat = db.execute("SELECT value FROM controls WHERE key='heartbeat'").fetchone()
         paused = db.execute("SELECT value FROM controls WHERE key='paused'").fetchone()
     except sqlite3.OperationalError:
         tasks, heartbeat, paused = [], None, None
+    superseded = []
     for t in tasks:
+        if t['status'] in ('failed', 'blocked') and t['successor'] is not None:
+            superseded.append(f'- Task {t["id"]} ({t["kind"]}, {t["status"]}) was superseded '
+                              f'by completed task {t["successor"]}.')
+            continue
         what = 'stuck past its lease' if t['status'] == 'running' else t['status']
         problems.append((f'task:{t["id"]}:{t["status"]}',
                          f'Research task {t["id"]} "{t["title"]}" (idea {t["idea_id"]}) is {what} after '
@@ -448,6 +458,8 @@ def health_report(db, crashes=(), now=None):
            'the worker heartbeat and process crashes.', '']
     out += [f'- **{sig}** — {text}' for sig, text in problems] or ['No problems found: the last cycle and '
                                                                  'the latest research run worked.']
+    if superseded:
+        out += ['', '## Superseded tasks (informational)', *superseded]
     for name in ('worker', 'dashboard'):
         logf = DATA / f'{name}.log'
         if logf.exists():

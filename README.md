@@ -290,7 +290,12 @@ release review, so the daily maximum is a ceiling rather than a typical count:
    failed or blocked task, or after 8 hours. A review without a clear decision keeps the
    version.
 
-**Health check and repair.** Before every cycle the supervisor checks the last cycle,
+**Health check and repair.** A newer task of the same kind that completes after a
+failure or block moves that earlier task to the informational section of the health
+report. Research and summary tasks must also match the idea. Codex timeout events
+include elapsed seconds, the deadline and up to 300 characters of scrubbed output.
+
+Before every cycle the supervisor checks the last cycle,
 failed or stuck research tasks, the worker heartbeat and crashes. A new problem starts a
 repair cycle once 15 minutes have passed since the last cycle started and no cycle or
 release review is in progress. The planner names the root cause (`DIAGNOSIS:` AGENT,

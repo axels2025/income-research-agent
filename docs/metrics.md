@@ -255,3 +255,25 @@ annual income and 0.65 USD per AUD. Expect 200.21 units and about AUD
 sizing as unverified in production until a sourced foreign example
 reconciles. For domestic ideas check parity, and for missing FX check
 the omission warning separately.
+## Bond fund rate sensitivity
+
+For conventional bond funds in credit, bond or fixed income categories, the
+calculator divides annual after-tax excess income in percentage points by
+effective duration in years and multiplies by 100 for basis points. Round-trip
+costs are spread over the holding period. Only the price break-even accumulates
+the advantage over multiple years. Unknown costs still trigger the zero-cost warning.
+
+The figures stage requests issuer evidence. Code requires the same HTTPS page
+as the selected NAV, a ticker in the title, effective duration above zero and
+at most 100 years, and both dates within the last 31 days including today.
+This freshness rule allows monthly snapshots. It can exclude valid separate
+factsheets. Matching metadata cannot authenticate the issuer or verify page content.
+The selected income and cash rate must also have key-figure provenance.
+
+For example, annualising a regular monthly payment of 0.149036 at NAV 25.04
+gives 4.8568% after 32% tax. Against 3.74% after-tax cash with zero assumed
+costs and 4.36 years effective duration, the illustrative immediate parallel
+rate rise is 25.61 bp. A trailing gross distribution yield of 6.98% instead
+gives 4.7464% after tax and 23.08 bp. Neither is a forecast. The approximation
+holds spreads, income and FX constant and ignores convexity, defaults and
+capital-loss tax effects.

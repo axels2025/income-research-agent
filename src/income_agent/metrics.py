@@ -484,6 +484,35 @@ def _compute(inputs, profile, report, idea, warnings):
             text = _money(x, cur)
         rows.append({'label': label, 'value': text, 'basis': basis})
 
+    duration = field('effective_duration_years')
+    provenance = inputs.get('_provenance')
+    edge = v.get('excess_after_tax_pp')
+    if (duration and 0 < duration <= 100 and edge is not None and not short_option
+            and payoff == 'linear' and category in {'credit', 'bonds', 'bond', 'fixed income', 'fixed_income'}
+            and isinstance(provenance, dict) and 'effective_duration_years' in provenance
+            and 'cash_benchmark.rate_pct' in provenance and bench_name and 0 <= bench_rate <= 15):
+        if 'gross_yield_run_rate_pct' in v:
+            income_key, basis = 'income_per_unit_run_rate_annual', 'regular run-rate'
+        elif 'gross_yield_trailing_pct' in v:
+            income_key, basis = 'income_per_unit_trailing_12m', 'trailing'
+        else:
+            income_key, basis = 'gross_cash_yield_pct', 'reported cash yield'
+        if income_key in provenance:
+            shock = edge * 100 / duration
+            if edge <= 0:
+                warnings.append('No positive annual after-tax income cushion over cash.')
+            elif math.isfinite(shock):
+                v['annual_rate_shock_vs_cash_bp'] = shock
+                rows.append({
+                    'label': 'Approximate rate rise erasing one year of extra after-tax income over cash',
+                    'value': f'{shock:.2f} bp',
+                    'basis': f'{basis} ({v["after_tax_yield_pct"]:.4f}% after tax, '
+                             f'{cost_drag:g} pp annualised trading cost deducted), '
+                             f'{duration:g} years effective duration. Immediate parallel interest-rate '
+                             'rise with unchanged credit spreads, FX and income. First-order price '
+                             'loss only. Excludes convexity, defaults and capital-loss tax effects. '
+                             'Illustration only, no forecast or spread sensitivity implied.'})
+
     assumptions = [
         f'Single marginal tax rate {m * 100:.0f}% (incl. Medicare levy where relevant); '
         'tax-rate sensitivity below.',

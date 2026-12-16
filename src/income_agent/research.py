@@ -81,6 +81,11 @@ STEPS = [
         'Units: percentages as percentage points (4.85, not 0.0485); money per unit in the '
         'quote currency in dollars, not cents (0.0812, not 8.12).\n'
         '- price: latest unit price or NAV, with its date.\n'
+        '- Only for conventional unleveraged bond funds, include top-level duration from '
+        'the same issuer product page as NAV, within 31 days of today and NAV date. '
+        'Use {"kind":"effective","instrument":"bond_fund","ticker":"ticker in idea title",'
+        '"years":number,"source":"https://...","as_of":"YYYY-MM-DD"}. Omit unless issuer '
+        'reports effective duration. Never substitute maturity, spread duration or estimates.\n'
         '- Include top-level quote_currency (actual trading ISO code) and income_currency '
         '(ISO code shared by both annual per-unit income fields). Only supply income in '
         'quote currency. Omit mismatched payouts unless you document the conversion with '
@@ -354,6 +359,8 @@ def _parse_figures(text):
              f'sums {t12["count"]:g} declarations but payments_per_year is {payments:g} '
              '(double-counted or missing payout?)')
     out = {'fields': fields}
+    if isinstance(data.get('duration'), dict):
+        out['duration'] = data['duration']
     for key in ('quote_currency', 'income_currency', 'quote_units_per_profile_currency'):
         if key in data:
             out[key] = data[key]
@@ -577,6 +584,10 @@ def summary_prompt(idea, notes, figures=None):
     task = (
         'Task: produce the executive summary of a completed research file on one income idea. '
         'Be decisive and honest. Use only figures found in the research notes.\n'
+        'For bond funds use the calculator basis throughout the verdict, income and cash '
+        'example: annualised regular run-rate per unit divided by price first, then trailing '
+        'per unit divided by price, then gross cash yield. Label other yields as comparisons '
+        'and explain differences. Deduct round-trip costs divided by holding years after tax.\n'
         'Rules for metrics_inputs: copy numbers from the notes; use null when a number is '
         'unknown and never estimate; percentages are percentage points (5.5 means 5.5%); '
         'per-unit amounts are in dollars, not cents. Choose ONE ongoing, unconditional cash '
@@ -636,6 +647,32 @@ def summary_prompt(idea, notes, figures=None):
 VERDICTS = {'pursue', 'pilot', 'watch', 'avoid'}
 
 
+def _bond_duration(observation, idea, inputs):
+    """Bind duration to the selected issuer NAV and the researched ticker."""
+    d = observation
+    if not isinstance(d, dict) or d.get('kind') != 'effective' or d.get('instrument') != 'bond_fund':
+        return None
+    ticker = str(d.get('ticker') or '')
+    title = str((idea or {}).get('title') or '')
+    if not re.fullmatch(r'[A-Z0-9.-]{2,12}', ticker) or not re.search(
+            rf'\b{re.escape(ticker)}\b', title):
+        return None
+    price = inputs.get('_provenance', {}).get('price', {})
+    source = _https(d.get('source'))
+    if source != price.get('source') or not re.fullmatch(r'https://[\w.-]+\.[a-zA-Z]+/[^\s]+', source):
+        return None
+    try:
+        observed = date.fromisoformat(d['as_of'])
+        priced = date.fromisoformat(price['as_of'])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if any(not 0 <= (date.today() - day).days <= 31 for day in (observed, priced)):
+        return None
+    years = d.get('years')
+    if type(years) in (int, float) and 0 < years <= 100:
+        return years
+
+
 def parse_summary(text, fallback_sources, profile=None, idea=None, figures=None):
     data = extract_json(text)
     if str(data.get('verdict', '')).lower() not in VERDICTS:
@@ -657,6 +694,8 @@ def parse_summary(text, fallback_sources, profile=None, idea=None, figures=None)
             data[key] = 'Not stated'
     inputs = data.get('metrics_inputs')
     if isinstance(inputs, dict):
+        inputs.pop('_provenance', None)
+        inputs.pop('effective_duration_years', None)
         if not figures:
             inputs.pop('quote_units_per_profile_currency', None)
         # New summaries of old notes may return explicit null placeholders.
@@ -666,6 +705,14 @@ def parse_summary(text, fallback_sources, profile=None, idea=None, figures=None)
     extra = []
     if figures:
         inputs, extra = merge_figures(inputs, figures)
+        duration = _bond_duration(figures.get('duration'), idea, inputs)
+        if duration:
+            inputs['effective_duration_years'] = duration
+            inputs['_provenance']['effective_duration_years'] = {
+                'value': duration, 'source': figures['duration']['source'],
+                'as_of': figures['duration']['as_of'], 'note': figures['duration']['ticker']}
+        elif figures.get('duration'):
+            extra.append('Duration omitted. Check effective years, fund ticker, issuer NAV URL and dates.')
         data['metrics_inputs'] = inputs
         data['key_figures'] = figures  # raw parsed figures, for auditing the merge
     elif not isinstance(inputs, dict):

@@ -396,7 +396,88 @@ class TestPipeline(Base):
         self.assertEqual(notes_for(self.db, idea_id), [])
 
 
+def disclosure(previous=False):
+    rows = [[end, label, value, '1.22'] for end, label, value in (
+        ('2025-12-31', 'FY2025Q4', '1.34'), ('2026-03-31', 'FY2026Q1', '1.92'),
+        ('2026-06-30', 'FY2026Q2', '2.47'), ('2026-09-30', 'FY2026Q3', '1.81'))]
+    return ['DLR', 'USD', 'AFFO', 'original', 'diluted AFFO/share',
+            'regular common dividend/share', 'https://example.org/' + ('old' if previous else 'new'),
+            'page 5', rows]
+
+
+def fenced(block):
+    return '```affo\n' + json.dumps(block) + '\n```'
+
+
+class TestAffo(unittest.TestCase):
+    def compare(self, main, other):
+        return research.affo.check([{'step': 'mechanics', 'body': fenced(main)},
+                                    {'step': 'evidence', 'body': other}])
+
+    def test_ratios(self):
+        other = disclosure(True)
+        for expected in ('4/4', '7.54', '4.88', '64.7%', '1.55×', 'FY2025Q4 91.0%'):
+            self.assertIn(expected, self.compare(disclosure(), fenced(other)))
+        other[-1].pop()
+        self.assertIn('partially corroborated (3/4', self.compare(disclosure(), fenced(other)))
+
+    def test_unavailable(self):
+        good = fenced(disclosure(True))
+        for body in ('```affo\n{\n```', good + '\n' + good, fenced(disclosure())):
+            self.assertIn('unavailable', self.compare(disclosure(), body))
+        for index, value in enumerate(('XYZ', 'AUD', 'different', 'restated', 'basic', 'special')):
+            block = disclosure()
+            block[index] = value
+            self.assertIn('unavailable', self.compare(block, good))
+        for replacement in ([], [disclosure()[-1][0]]):
+            block = disclosure()
+            block[-1][1:2] = replacement
+            self.assertIn('unavailable', self.compare(block, good))
+        block = disclosure()
+        block[-1][0][0] = '2025-12-30'
+        self.assertIn('unavailable', self.compare(block, good))
+        self.assertEqual(research.affo.check([{'step': 'mechanics', 'body': 'legacy'}]), '')
+
+    def test_exceptional(self):
+        for column, value, expected in ((2, '0', 'uncovered'), (2, '-1', 'uncovered'),
+                                        (3, '0', 'Coverage undefined')):
+            main, other = disclosure(), disclosure(True)
+            for row in main[-1] + other[-1]:
+                row[column] = value
+            self.assertIn(expected, self.compare(main, fenced(other)))
+
+
 class TestKeyFiguresStage(Base):
+    def test_conflict_survives_summary(self):
+        class BlindBackend(FakeBackend):
+            def complete(self, instructions, prompt, use_web=False, timeout=None):
+                answer = super().complete(instructions, prompt, use_web, timeout)
+                if 'Research stage: How it works' in prompt:
+                    block = disclosure()
+                    block[-1][0][2] = '1.92'
+                    return Answer('Wrong 1.92 payout 60.1%\n' + 'notes\n' * 3000 + fenced(block))
+                if 'Research stage: Returns & evidence' in prompt:
+                    return Answer(fenced(disclosure(True)))
+                return answer
+
+        idea_id = self.start_idea([])
+        backend = BlindBackend(summary=dict(SUMMARY, evidence_highlights=['60.1% payout, 19.8×']))
+        worker = self.worker(backend)
+        worker.enqueue_step(idea_id, self.TITLE, 0)
+        self.run_ticks(worker)
+        prompts = self.idea_calls(backend, self.TITLE)
+        self.assertEqual(len(prompts), 7)
+        self.assertNotIn('1.92', prompts[1])
+        self.assertNotIn('60.1%', prompts[1])
+        self.assertIn('AFFO conflict', prompts[-1])
+        idea = get_idea(self.db, idea_id)
+        self.assertEqual(idea['status'], 'complete')
+        warning = idea['report']['evidence_highlights'][0]
+        self.assertIn('FY2025Q4', warning)
+        self.assertIn('1.92/1.22 vs 1.34/1.22', warning)
+        self.assertIn(warning, Path(idea['report_path']).read_text())
+        self.assertEqual(calls_today(self.db), len(backend.calls))
+
     TITLE = 'In-flight income idea'
 
     def start_idea(self, steps):

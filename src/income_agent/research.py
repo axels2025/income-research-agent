@@ -4,7 +4,7 @@ from datetime import date
 import json
 import re
 
-from income_agent import metrics
+from income_agent import affo, metrics
 from income_agent.state import clean_sources
 
 STEPS = [
@@ -235,7 +235,13 @@ def step_prompt(config, idea, step_key, prior_notes, digest_text, web):
     task = task.replace('{jurisdiction}', str(config['profile']['jurisdiction']))
     parts = [idea_brief(idea), f'Research date: {date.today().isoformat()}',
              f'Research stage: {label}\n{task}']
-    if prior_notes:
+    if step_key == 'mechanics':
+        parts.append(affo.FORMAT + 'Use the latest issuer supplement for four consecutive quarters.')
+    if step_key == 'evidence':
+        # Keep even prose and derived ratios out of the second extraction.
+        parts.append(affo.FORMAT + 'Independently transcribe overlapping quarters from a '
+                     'distinct earlier issuer supplement, including the oldest of the latest four.')
+    elif prior_notes:
         parts.append(
             'Notes from earlier stages (build on them, do not repeat them):\n'
             + '\n\n'.join(f'## {n["step"]}\n{n["body"][:4000]}' for n in prior_notes)
@@ -587,6 +593,12 @@ def summary_prompt(idea, notes, figures=None):
         + '\n\n'.join(f'## Stage: {n["step"]}\n{body(n)}' for n in notes)
         + '\n</research_notes>'
     )
+    check = affo.check(notes)
+    if check:
+        task += (' Distinguish latest from trailing AFFO coverage and disclose the weakest '
+                 'quarter. Follow the AFFO check. For conflicts or unavailable checks omit '
+                 'trailing ratios, multiples and confident sustainability claims.')
+        data += '\nAFFO check output:\n' + check
     return task, data
 
 

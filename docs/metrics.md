@@ -1,5 +1,16 @@
 # Computed key numbers (`src/income_agent/metrics.py`)
 
+For Australian profiles with a stated marginal fraction 0 ≤ m < 1, positive gross
+yield y and after-tax cash benchmark b, the required usable franked fraction is
+`max(0, ((b + c) / (y * (1 - m)) - 1) * (1 - t) / t)`. Here c is round-trip
+cost divided by holding years, using the calculator defaults (zero cost, one year)
+when omitted. A missing, zero or invalid company rate t outside (0, 1) triggers
+a warning instead of a guessed rate. Above 100% the target is impossible.
+Headroom subtracts the unrounded requirement from the supplied positive franked
+share in percentage points. Unknown shares still earn zero credit in calculated
+income. This ordinary-income scenario assumes full eligibility and usable credits.
+It establishes neither actual fund tax components nor compensation for capital risk.
+
 The executive-summary model call also returns `metrics_inputs`: numbers copied from the
 research notes (null when unknown). The agent then computes the figures below
 deterministically, with no extra model call, and shows them as **Key numbers (computed)**

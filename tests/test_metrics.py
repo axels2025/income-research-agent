@@ -23,6 +23,53 @@ def warned(result, text):
     return any(text.lower() in w.lower() for w in result['warnings'])
 
 
+class TestFrankingThreshold(unittest.TestCase):
+    divi = dict(WMX, price=11.5759, income_per_unit_run_rate_annual=.588,
+                income_per_unit_trailing_12m=.61512838, round_trip_cost_pct=.68,
+                cash_benchmark=dict(BENCH, rate_pct=5.55), franked_share_pct=None)
+
+    def rows(self, result):
+        return next((t['rows'] for t in result['tables']
+                     if t['title'].startswith('Usable franking')), [])
+
+    def test_divi_round_trip(self):
+        result = metrics.compute(self.divi, PROFILE)
+        regular, trailing = self.rows(result)
+        self.assertEqual(regular[1:5], ['1 yr', '0.68% pa', '67.55%', 'unknown'])
+        self.assertEqual(result['values']['franking_credit_pct'], 0)
+        for row, payment in ((regular, .588), (trailing, .61512838)):
+            expected = (6.55 / (payment / 11.5759 * 100) - 1) * 700 / 3
+            self.assertEqual(row[3], f'{expected:.2f}%')
+            self.assertIn(' | '.join(row), '\n'.join(metrics.markdown_lines(result)))
+            inputs = dict(self.divi, franked_share_pct=float(row[3][:-1]))
+            if row == trailing:
+                inputs.pop('income_per_unit_run_rate_annual')
+            values = metrics.compute(inputs, PROFILE)['values']
+            self.assertAlmostEqual(values['excess_after_tax_pp'], 0, delta=.01)
+
+    def test_headroom_and_costs(self):
+        inputs = dict(self.divi, franked_share_pct=76.5)
+        result = metrics.compute(inputs, PROFILE)
+        control = metrics.compute(inputs, dict(PROFILE, jurisdiction=''))
+        self.assertEqual(json.dumps(result['values']), json.dumps(control['values']))
+        self.assertEqual(self.rows(result)[0][4], '+8.95')
+        longer = metrics.compute(dict(inputs, holding_years=5), PROFILE)
+        self.assertLess(float(self.rows(longer)[0][3][:-1]), 32)
+
+    def test_limits(self):
+        for rate in (None, 0, -1, 100):
+            result = metrics.compute(dict(self.divi, franking_company_tax_rate_pct=rate), PROFILE)
+            self.assertTrue(warned(result, 'franking threshold skipped'))
+            self.assertFalse(self.rows(result))
+        for profile in (dict(PROFILE, jurisdiction='Canada'),
+                        *(dict(PROFILE, marginal_tax_rate=m) for m in (-1, 1, None))):
+            self.assertFalse(self.rows(metrics.compute(self.divi, profile)))
+        self.assertFalse(self.rows(metrics.compute(dict(self.divi, cash_benchmark=None), PROFILE)))
+        for y, required in ((0, None), (10, '0.00%'), (1, '>100%')):
+            rows = self.rows(metrics.compute(dict(self.divi, price=None, gross_cash_yield_pct=y), PROFILE))
+            self.assertEqual(rows[0][3] if rows else None, required)
+
+
 class TestIncomeBases(unittest.TestCase):
     def inputs(self, trailing=.495993, annual=.598, count=4):
         def figure(value):
@@ -67,7 +114,7 @@ class TestIncomeBases(unittest.TestCase):
 
     def test_equal_and_missing_cash(self):
         equal = metrics.compute(self.inputs(.5, .5), PROFILE)
-        self.assertEqual(equal['warnings'], [])
+        self.assertEqual(equal['warnings'], ['franking threshold skipped: company tax rate unknown or invalid.'])
         self.assertEqual(len(equal['tables'][-1]['rows']), 2)
         result = metrics.compute(dict(self.inputs(.5, .9), cash_benchmark=None), PROFILE)
         self.assertEqual(len(result['tables'][-1]['columns']), 4)
@@ -156,8 +203,9 @@ class TestWMX(unittest.TestCase):
 
     def test_tables(self):
         titles = [t['title'] for t in self.r['tables']]
-        self.assertEqual(len(self.r['tables']), 3, titles)
-        sens, stress, grid = self.r['tables']
+        self.assertEqual(len(self.r['tables']), 4, titles)
+        sens, stress, grid, threshold = self.r['tables']
+        self.assertEqual(len(threshold['rows']), 2)
         self.assertEqual(len(sens['rows']), 3)
         self.assertEqual(len(sens['columns']), 4)
         self.assertEqual(len(stress['rows']), 1)
@@ -447,7 +495,8 @@ class TestTrackRecord(unittest.TestCase):
         self.assertFalse(any('Track record' in t['title'] for t in base['tables']))
         self.assertFalse(any('track' in a.lower() for a in base['assumptions'] + base['warnings']))
         self.assertEqual([t['title'][:20] for t in base['tables']],
-                         ['Tax-rate sensitivity', 'Stress scenarios (ca', '1-year total return '])
+                         ['Tax-rate sensitivity', 'Stress scenarios (ca', '1-year total return ',
+                          'Usable franking to m'])
         self.assertEqual(len(base['rows']), 22)  # same as v0.2.0
 
     def test_parse_summary_round_trip(self):

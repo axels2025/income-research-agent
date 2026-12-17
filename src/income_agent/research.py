@@ -679,6 +679,9 @@ def summary_prompt(idea, notes, figures=None):
     task = (
         'Task: produce the executive summary of a completed research file on one income idea. '
         'Be decisive and honest. Use only figures found in the research notes.\n'
+        'Use the computed franking threshold in the final report table when available and '
+        'reconcile or retract earlier franking break-even claims against final costs, holding '
+        'period and cash benchmark, distinguishing estimates from verified tax components.\n'
         'For bond funds use the calculator basis throughout the verdict, income and cash '
         'example: annualised regular run-rate per unit divided by price first, then trailing '
         'per unit divided by price, then gross cash yield. Label other yields as comparisons '

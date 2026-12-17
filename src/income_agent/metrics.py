@@ -566,6 +566,47 @@ def _compute(inputs, profile, report, idea, warnings):
                            'captured by these figures.')
     assumptions += sizing + tr_assumptions
 
+    if (re.search(r'\baustralia(?:n)?\b', jurisdiction, re.I)
+            and gross is not None and bench_rate is not None and 0 <= m < 1
+            and num(profile.get('marginal_tax_rate')) is not None):
+        if not 0 < t < 1:
+            warnings.append('franking threshold skipped: company tax rate unknown or invalid.')
+        else:
+            bases = [('Regular', v.get('gross_yield_run_rate_pct')),
+                     ('Trailing', v.get('gross_yield_trailing_pct'))]
+            if all(y is None for _, y in bases):
+                bases = [('Reported', gross)]
+            thresholds = []
+            for label, y in bases:
+                if y is None or y * (1 - m) <= 0:
+                    continue
+                target = v['benchmark_after_tax_pct'] + cost_drag
+                required = max(0, (target / (y * (1 - m)) - 1) * (1 - t) / t * 100)
+                if math.isclose(required, 100, abs_tol=1e-12, rel_tol=0):
+                    required = 100
+                if required > 100:
+                    outcome = 'Cannot match cash even fully franked'
+                elif required == 0:
+                    outcome = ('Beats cash without franking' if y * (1 - m) > target
+                               else 'Matches cash without franking')
+                else:
+                    outcome = 'Matches cash at this share'
+                thresholds.append([
+                    label, f'{holding:g} yr', f'{cost_drag:.2f}% pa',
+                    '>100%' if required > 100 else f'{required:.2f}%',
+                    f'{franked - required:+.2f}' if franking_on else 'unknown', outcome])
+            if thresholds:
+                tables.append({
+                    'title': f'Usable franking to match cash ({franking_rate:g}% company tax)',
+                    'columns': ['Income', 'Holding', 'Cost drag', 'Required', 'Headroom (pp)', 'Outcome'],
+                    'rows': thresholds})
+                assumptions.append(
+                    'Franking sensitivity assumes eligible, fully usable credits and ordinary '
+                    'income. Actual tax components may differ. Matching income does not cover '
+                    'capital risk or justify a verdict upgrade.')
+                if holding * 365 < 45 and not franking_on:
+                    warnings.append('Under 45 days, franking credits may be denied entirely.')
+
     return {'values': {k: _round(x) for k, x in v.items()}, 'rows': rows, 'tables': tables,
             'assumptions': assumptions, 'warnings': warnings, 'inputs': inputs}
 

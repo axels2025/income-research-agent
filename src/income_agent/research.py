@@ -259,11 +259,13 @@ def step_prompt(config, idea, step_key, prior_notes, digest_text, web):
     parts = [idea_brief(idea), f'Research date: {date.today().isoformat()}',
              f'Research stage: {label}\n{task}']
     if step_key == 'mechanics':
-        parts.append(affo.FORMAT + 'Use the latest issuer supplement for four consecutive quarters.')
+        parts.append(affo.FORMAT + 'Use the latest issuer supplement for four consecutive quarters. '
+                     'Return a single record and disclose any additional dividend sources.')
     if step_key == 'evidence':
         # Keep even prose and derived ratios out of the second extraction.
-        parts.append(affo.FORMAT + 'Independently transcribe overlapping quarters from a '
-                     'distinct earlier issuer supplement, including the oldest of the latest four.')
+        parts.append(affo.EVIDENCE_FORMAT + 'Independently transcribe overlapping quarters from a '
+                     'distinct earlier issuer supplement, including the oldest of the latest four. '
+                     'Use multiple supplements where available.')
     elif prior_notes:
         parts.append(
             'Notes from earlier stages (build on them, do not repeat them):\n'
@@ -745,7 +747,9 @@ def summary_prompt(idea, notes, figures=None):
     if check:
         task += (' Distinguish latest from trailing AFFO coverage and disclose the weakest '
                  'quarter. Follow the AFFO check. For conflicts or unavailable checks omit '
-                 'trailing ratios, multiples and confident sustainability claims.')
+                 'trailing ratios, multiples and confident sustainability claims. For partial '
+                 'matches label trailing payout and coverage "partially corroborated (n/4)" '
+                 'using the matched count. Never call partial results verified.')
         data += '\nAFFO check output:\n' + check
     return task, data
 

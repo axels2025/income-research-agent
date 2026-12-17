@@ -17,6 +17,14 @@ AFFO and regular common dividend attributable to that quarter as decimal strings
 at disclosed precision). Exclude specials and describe separately. Use stable
 definition identifiers across releases only if comparable. Replace original with
 restated for revisions or definition changes. Use [] for unavailable data.
+Use <TICKER>-AFFO-per-share-diluted for standard issuer AFFO, retaining any
+distinct measure qualifiers (e.g. normalized) before AFFO.
+"""
+
+EVIDENCE_FORMAT = FORMAT + """
+Wrap 1–6 such records in an outer JSON array, one per disclosure with its own
+https URL and page/table. Include 1–4 rows each, at most 16 rows total.
+Keep ticker, currency and definition identical. Avoid mirrors of the same release.
 """
 
 
@@ -26,11 +34,25 @@ def amount(value):
     return Decimal(value)
 
 
-def extract(body):
+def extract(body, multi=False):
     if body.count('```affo') != 1:
         raise ValueError
     raw, = re.findall(r'^\s*```affo[ \t]*\n(.*?)^\s*```[ \t]*$', body, re.M | re.S)
     block = json.loads(raw)
+    if not isinstance(block, list) or not block:
+        raise ValueError
+    if isinstance(block[0], str):
+        record = parse_record(block)
+        return [record] if multi else record
+    if not multi or not 1 <= len(block) <= 6:
+        raise ValueError
+    records = [parse_record(item) for item in block]
+    if sum(len(rows) for _, _, rows in records) > 16:
+        raise ValueError
+    return records
+
+
+def parse_record(block):
     if not isinstance(block, list):
         raise ValueError
     ticker, currency, definition, revision, basis, dividend, url, location, rows = block
@@ -59,7 +81,8 @@ def extract(body):
     for a, b in zip(ordered, ordered[1:]):
         if not 80 <= (periods[b][0] - periods[a][0]).days / (b - a) <= 100:
             raise ValueError
-    return block[:3], (source.hostname, source.path.rstrip('/')), periods
+    identifier = re.sub(r'[\s_\-.]+', '-', definition.casefold())
+    return (ticker, currency, identifier), (source.hostname, source.path.rstrip('/')), periods
 
 
 def check(notes):
@@ -69,30 +92,31 @@ def check(notes):
     unavailable = 'AFFO check unavailable. Treat trailing coverage and valuation as unknown.'
     try:
         meta, source, main = extract(bodies.get('mechanics', ''))
-        other, reference, overlap = extract(bodies.get('evidence', ''))
+        records = extract(bodies.get('evidence', ''), multi=True)
     except (ValueError, TypeError, AttributeError, RecursionError, OverflowError):
         return unavailable
-    if (meta != other or source == reference or len(main) != 4
-            or max(main) - min(main) != 3):
+    if (len(main) != 4 or max(main) - min(main) != 3
+            or any(other != meta for other, _, _ in records)):
         return unavailable
-    common = sorted(main.keys() & overlap.keys())
-    if not common:
-        return unavailable
+    matched = set()
     conflicts = []
     mismatched_dates = False
-    for key in common:
-        end, label, value, dividend = main[key]
-        second, _, alternate, paid = overlap[key]
-        if end != second:
-            mismatched_dates = True
-            continue
-        if (value, dividend) != (alternate, paid):
-            conflicts.append(f'{label} ({end}) AFFO/dividend {value}/{dividend} vs {alternate}/{paid}')
+    for _, reference, rows in records:
+        for key in main.keys() & rows.keys():
+            end, label, value, dividend = main[key]
+            second, _, alternate, paid = rows[key]
+            if end != second:
+                mismatched_dates = True
+            elif (value, dividend) != (alternate, paid):
+                conflicts.append(f'{label} ({end}) AFFO/dividend {value}/{dividend} vs {alternate}/{paid}')
+            elif source != reference:
+                matched.add(key)
+    common = sorted(matched)
     if conflicts:
         return ('WARNING — AFFO conflict. Disregard trailing payout, coverage, valuation multiples '
                 'and sustainability claims anywhere in this report. ' + ', '.join(conflicts))
 
-    if mismatched_dates:
+    if mismatched_dates or not common:
         return unavailable
     status = 'verified across disclosures' if len(common) == 4 else 'partially corroborated'
     labels = ', '.join(main[k][1] for k in common)
@@ -115,4 +139,5 @@ def check(notes):
     if payouts:
         ratio, label = max(payouts)
         result += f'Highest defined quarterly payout {label} {ratio:.1%}.'
-    return result
+    return result + (' Matches compare cited host and path only. Mirrors and reused '
+                     'dividend sources may limit independence.')

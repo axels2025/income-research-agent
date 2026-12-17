@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 import json
 import re
 
-from income_agent import affo, metrics
+from income_agent import affo, dividend_coverage, metrics
 from income_agent.state import clean_sources
 
 STEPS = [
@@ -258,6 +258,10 @@ def step_prompt(config, idea, step_key, prior_notes, digest_text, web):
     task = task.replace('{jurisdiction}', str(config['profile']['jurisdiction']))
     parts = [idea_brief(idea), f'Research date: {date.today().isoformat()}',
              f'Research stage: {label}\n{task}']
+    if step_key in ('mechanics', 'evidence') and dividend_coverage.eligible(idea):
+        parts.append(dividend_coverage.FORMAT + (
+            'Use issuer earnings releases.' if step_key == 'mechanics' else
+            'Independently transcribe from separate regulatory filings, not earnings releases.'))
     if step_key == 'mechanics':
         parts.append(affo.FORMAT + 'Use the latest issuer supplement for four consecutive quarters. '
                      'Return a single record and disclose any additional dividend sources.')
@@ -751,6 +755,12 @@ def summary_prompt(idea, notes, figures=None):
                  'matches label trailing payout and coverage "partially corroborated (n/4)" '
                  'using the matched count. Never call partial results verified.')
         data += '\nAFFO check output:\n' + check
+    cash = dividend_coverage.check(idea, notes)
+    if cash:
+        task += (' Use only the FCF check for trailing dividend coverage. If unknown or '
+                 'conflicting omit trailing ratios. Label ratios with exact status and end '
+                 'date, distinguish interim data, cite filings and discuss competing uses of cash.')
+        data += '\nFCF check output:\n' + cash
     return task, data
 
 

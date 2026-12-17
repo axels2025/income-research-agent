@@ -265,7 +265,7 @@ class Worker:
         all_sources = [s for n in notes for s in n['sources']]
         report = research.parse_summary(answer.text, all_sources, self.config['profile'], idea,
                                         figures)
-        check = research.affo.check(notes)
+        check = research.affo.check(notes) or research.dividend_coverage.check(idea, notes)
         if check:
             report['evidence_highlights'].insert(0, check)
         self.reports_dir.mkdir(parents=True, exist_ok=True)

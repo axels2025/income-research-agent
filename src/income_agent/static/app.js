@@ -186,7 +186,7 @@ function renderMetrics(root, m) {
   root.append(node('h3', 'Key numbers (computed)'));
   const rows = Array.isArray(m.rows) ? m.rows : [];
   if (rows.length) root.append(dataTable(['Measure', 'Value', 'Basis'], rows.map((r) => [r.label, r.value, r.basis])));
-  else root.append(node('p', 'No figures could be computed from the extracted inputs.', 'muted'));
+  else if (!m.tables?.length) root.append(node('p', 'No figures could be computed from the extracted inputs.', 'muted'));
   for (const t of Array.isArray(m.tables) ? m.tables : []) {
     root.append(node('h3', t.title, 'sub'));
     root.append(dataTable(t.columns || [], t.rows || []));

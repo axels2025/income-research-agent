@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 import json
 import re
 
-from income_agent import affo, dividend_coverage, metrics
+from income_agent import affo, dividend_coverage, metrics, expiry
 from income_agent.state import clean_sources
 
 STEPS = [
@@ -263,6 +263,8 @@ def step_prompt(config, idea, step_key, prior_notes, digest_text, web):
             'Use issuer earnings releases.' if step_key == 'mechanics' else
             'Independently transcribe from separate regulatory filings, not earnings releases.'))
     if step_key == 'mechanics':
+        if idea.get('category') == 'options':
+            parts.append(expiry.FORMAT)
         parts.append(affo.FORMAT + 'Use the latest issuer supplement for four consecutive quarters. '
                      'Return a single record and disclose any additional dividend sources.')
     if step_key == 'evidence':
@@ -273,7 +275,7 @@ def step_prompt(config, idea, step_key, prior_notes, digest_text, web):
     elif prior_notes:
         parts.append(
             'Notes from earlier stages (build on them, do not repeat them):\n'
-            + '\n\n'.join(f'## {n["step"]}\n{n["body"][:4000]}' for n in prior_notes)
+            + '\n\n'.join(f'## {n["step"]}\n{expiry.prose(idea, n)[:4000]}' for n in prior_notes)
         )
     if web:
         parts.append('Search the web thoroughly for this stage. Prefer primary sources and data.')
@@ -734,8 +736,13 @@ def summary_prompt(idea, notes, figures=None):
            'alternative.\n' if idea.get('origin') == 'baseline' else '')
         + 'Output a single JSON object with this structure:\n' + SUMMARY_SCHEMA
     )
+    if idea.get('category') == 'options':
+        task += (' Explain one downside and one upside comparison when available. '
+                 'The expiry table is calculated separately. Never use illustrative scenarios '
+                 'for expected_range, annualised income, yield, cash comparisons or metrics_inputs. '
+                 'Without independent evidence write "unknown" for dependable income.')
     def body(n):
-        text = n['body']
+        text = expiry.prose(idea, n)
         if n['step'] == 'figures' and key_figures:
             text = _JSON_BLOCK.sub('[key figures JSON: see <key_figures>]', text)
         return text[:9000]

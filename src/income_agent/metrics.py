@@ -831,7 +831,8 @@ def markdown_lines(metrics):
         out += ['| Measure | Value | Basis |', '|---|---|---|']
         out += [f'| {_cell(r["label"])} | {_cell(r["value"])} | {_cell(r["basis"])} |' for r in rows]
     else:
-        out.append('No figures could be computed.')
+        if not metrics.get('tables'):
+            out.append('No figures could be computed.')
     for table in metrics.get('tables') or []:
         out += ['', f'**{_cell(table["title"])}**', '',
                 '| ' + ' | '.join(_cell(c) for c in table['columns']) + ' |',

@@ -38,6 +38,14 @@ def _timeout_tail(exc, key):
     return ' '.join(line for line in output.splitlines() if not sensitive.search(line))[-300:]
 
 
+_SEARCH_TOOL = r"\bweb[ _]search(?:_preview)?\b"
+_SEARCH_REJECTIONS = (
+    _SEARCH_TOOL + r"""['"`]?\s+(?:tool\s+)?(?:is\s+)?(?:unsupported|not supported|not enabled|disabled)\b""",
+    r"""\b(?:unknown|unsupported|disabled) tool[:\s]+['"`]?""" + _SEARCH_TOOL,
+    r"""\bdoes not support (?:the )?(?:tool[: ]+)?['"`]?""" + _SEARCH_TOOL,
+)
+
+
 class WebSearchUnavailable(ModelError):
     """Codex could not use its web-search tool."""
 
@@ -119,11 +127,19 @@ class CodexBackend:
                 raise ModelBlocked(f'Could not start Codex CLI: {exc.strerror or "execution failed"}') from exc
 
             if result.returncode:
-                diagnostic = (result.stderr or result.stdout or '').lower()
+                diagnostic = '\n'.join(
+                    line for line in (result.stderr or result.stdout or '').lower().splitlines()
+                    if not line.lstrip().startswith('web search:')
+                )
                 if '401' in diagnostic or 'unauthorized' in diagnostic or 'invalid api key' in diagnostic:
                     raise ModelBlocked('Codex rejected OPENAI_API_KEY (HTTP 401). Check the API key in the environment or Keychain.')
-                if 'web search' in diagnostic and use_web:
-                    raise WebSearchUnavailable('Codex web search is unavailable')
+                if search_mode == 'live' and any(
+                    re.search(pattern, line)
+                    for line in diagnostic.splitlines() for pattern in _SEARCH_REJECTIONS
+                ):
+                    tail = _timeout_tail(result, key)
+                    raise WebSearchUnavailable('Codex web search is unavailable'
+                                               + (f' — {tail}' if tail else ''))
                 raise ModelError(f'Codex CLI failed (exit status {result.returncode})')
 
             text = result_path.read_text().strip() if result_path.exists() else ''

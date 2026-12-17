@@ -67,6 +67,7 @@ class Worker:
         self.backend = backend if backend is not None else make_backend(self.runtime)
         self.fetcher = fetcher
         self.notifier = notifier
+        self.clock = now
 
     # ---- scheduling -------------------------------------------------------------
     def schedule(self):
@@ -149,29 +150,51 @@ class Worker:
     def ask(self, task, prompt, use_web, extra_instructions='', timeout=None):
         if self.backend is None:
             raise Blocked('Model backend is disabled (runtime.backend = "none")')
-        if get_control(self.db, 'web_search_unavailable'):
-            use_web = False
+        use_web = use_web and self.web_enabled()
         if not reserve_model_call(self.db, task['id'], self.runtime['max_model_calls_per_day']):
             raise Deferred('Daily model-call allowance reached; continuing tomorrow (UTC)',
                            next_utc_midnight())
+        recovering = use_web and get_control(self.db, 'web_search_unavailable')
+        if recovering:
+            # The worker lock serializes calls. Leave eligibility intact on transient errors.
+            with self.db:
+                event(self.db, 'web_search', 'Attempting live search recovery',
+                      task['idea_id'], task['id'])
         try:
             instructions = research.instructions(self.config)
             if extra_instructions:
                 instructions += '\n\n' + extra_instructions
-            if timeout:
-                return self.backend.complete(instructions, prompt, use_web, timeout=timeout)
-            return self.backend.complete(instructions, prompt, use_web)
+            kwargs = {'timeout': timeout} if timeout else {}
+            answer = self.backend.complete(instructions, prompt, use_web, **kwargs)
         except WebSearchUnavailable as exc:
+            if not use_web:
+                raise
             with self.db:
-                set_control(self.db, 'web_search_unavailable', str(exc)[:300])
+                reason = str(exc) or 'Web search unavailable'
+                set_control(self.db, 'web_search_unavailable', reason)
+                set_control(self.db, 'web_search_retry_at', self.clock() + 6 * 3600)
                 event(self.db, 'web_search',
-                      'Codex web search is unavailable; using news/RSS evidence instead. '
-                      'Clear it from the dashboard after web search becomes available.',
+                      f'Using news/RSS for six hours. {reason}',
                       task['idea_id'], task['id'])
             raise ModelError('Retrying without web search') from exc
+        if recovering:
+            with self.db:
+                set_control(self.db, 'web_search_unavailable', '')
+                set_control(self.db, 'web_search_retry_at', '')
+                event(self.db, 'web_search', 'Live search restored', task['idea_id'], task['id'])
+        return answer
 
     def web_enabled(self):
-        return self.runtime['web_search'] and not get_control(self.db, 'web_search_unavailable')
+        if not self.runtime['web_search']:
+            return False
+        if not get_control(self.db, 'web_search_unavailable'):
+            return True
+        try:
+            retry = float(get_control(self.db, 'web_search_retry_at', ''))
+        except ValueError:
+            return True
+        current = self.clock()
+        return not (current < retry <= current + 6 * 3600)
 
     def headlines(self, queries, feeds=()):
         items, problems = sources.gather(queries, feeds, self.runtime['feed_items_per_query'],
@@ -191,7 +214,7 @@ class Worker:
         if not items and not web:
             raise ModelError('No headlines could be collected and web search is unavailable')
         answer = self.ask(task, research.discovery_prompt(
-            self.config, sources.digest(items), existing, web), use_web=True,
+            self.config, sources.digest(items), existing, web), use_web=web,
             timeout=self.runtime['discovery_timeout_seconds'])
         found = research.parse_discovery(answer.text)
         added = []
@@ -213,7 +236,7 @@ class Worker:
         web = self.web_enabled()
         items = [] if web else self.headlines([f'{idea["title"]} {research.STEPS[research.STEP_KEYS.index(step)][1]}', idea['title']])
         answer = self.ask(task, research.step_prompt(
-            self.config, idea, step, prior, sources.digest(items, 25), web), use_web=True)
+            self.config, idea, step, prior, sources.digest(items, 25), web), use_web=web)
         cited = clean_sources(answer.citations + research.sources_from_text(answer.text)
                               + [{'url': i['url'], 'title': i['title']} for i in items[:10]])
         with self.db:

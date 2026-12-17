@@ -63,6 +63,12 @@ Executive summary + computed key numbers + Markdown report   (1 call)
 
 One idea takes 7 model calls and roughly 20–30 minutes.
 
+If Codex explicitly rejects the search tool, the worker records a scrubbed diagnostic
+and uses news feeds for six hours across restarts. The next eligible discovery or
+research call retries live search. Older failures without a deadline retry immediately.
+Clear the failure on the dashboard to retry sooner. Timeouts and ordinary errors
+leave the deadline unchanged. A successful request does not prove page retrieval.
+
 ## Architecture
 
 ```

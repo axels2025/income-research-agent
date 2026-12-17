@@ -277,3 +277,21 @@ rate rise is 25.61 bp. A trailing gross distribution yield of 6.98% instead
 gives 4.7464% after tax and 23.08 bp. Neither is a forecast. The approximation
 holds spreads, income and FX constant and ignores convexity, defaults and
 capital-loss tax effects.
+
+## Comparing income bases
+
+The comparison requires a positive sourced price (primary or accepted dual-vendor
+close), matching currencies and two validated per-unit amounts. The trailing
+declaration count must match payments per year. A reported yield cannot substitute.
+
+For each basis, gross yield is 100 × annual distributions / price. Net yield is
+(gross yield + applicable franking credit) × (1 − marginal rate) − round-trip
+cost / holding years. Annual net income is capital × net yield / 100. The optional
+gap subtracts the after-tax cash rate in percentage points.
+
+The calculator names the sole basis beating cash, if any. A gross difference
+of at least 15% of the lower yield (`INCOME_DIVERGENCE`) flags a possible high
+payout or cut even when both trail cash. Equal yields show both rows without
+a divergence warning. Trailing payments may include exceptional amounts and
+the latest regular payment may change. Neither is a forecast. Run-rate still
+takes precedence for break-evens, stress tests and interest-rate sensitivity.

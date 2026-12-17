@@ -23,6 +23,77 @@ def warned(result, text):
     return any(text.lower() in w.lower() for w in result['warnings'])
 
 
+class TestIncomeBases(unittest.TestCase):
+    def inputs(self, trailing=.495993, annual=.598, count=4):
+        def figure(value):
+            return dict(value=value, source='https://example.org/fund', as_of='2026-12-01')
+
+        raw = dict(price=figure(12.53), payments_per_year=figure(4),
+                   income_per_unit_trailing_12m=dict(figure(trailing), count=count),
+                   income_per_unit_run_rate_annual=figure(annual),
+                   quote_currency='AUD', income_currency='AUD')
+        return research.merge_figures(dict(capital=100000, round_trip_cost_pct=.23,
+                                           cash_benchmark=dict(BENCH, rate_pct=5.55)),
+                                      research.parse_figures(json.dumps(raw)))[0]
+
+    def test_ggov(self):
+        inputs = self.inputs()
+        result = metrics.compute(inputs, PROFILE)
+        v = result['values']
+        a, b = v['after_tax_yield_trailing_pct'], v['after_tax_yield_run_rate_pct']
+        self.assertAlmostEqual(a, 2.46, places=2)
+        self.assertAlmostEqual(b, 3.02, places=2)
+        self.assertAlmostEqual((b - a) * 1000, 554, delta=1)
+        self.assertTrue(warned(result, 'unusually high'))
+        self.assertFalse(warned(result, 'beats cash'))
+        self.assertIn('Income basis comparison', '\n'.join(metrics.markdown_lines(result)))
+        self.assertEqual(len(result['tables'][-1]['columns']), 5)
+        inputs.update(effective_duration_years=7, cash_benchmark=dict(BENCH, rate_pct=3))
+        inputs['_provenance'].update({'effective_duration_years': {}, 'cash_benchmark.rate_pct': {}})
+        full = metrics.compute(inputs, PROFILE, idea={'category': 'bonds'})
+        inputs['_provenance']['income_per_unit_trailing_12m'].pop('count')
+        old = metrics.compute(inputs, PROFILE, idea={'category': 'bonds'})
+        self.assertIn('annual_rate_shock_vs_cash_bp', old['values'])
+        self.assertEqual(old['values'], {k: full['values'][k] for k in old['values']})
+        self.assertEqual(old['rows'], full['rows'])
+        self.assertEqual(old['tables'], full['tables'][:-1])
+
+    def test_cash_both_directions(self):
+        high = metrics.compute(self.inputs(.5, .9), PROFILE)
+        cut = metrics.compute(self.inputs(.9, .5), PROFILE)
+        self.assertTrue(warned(high, 'only the annualised run-rate beats cash'))
+        self.assertTrue(warned(cut, 'only the trailing 12 months beats cash'))
+        self.assertTrue(warned(cut, 'possible distribution cut'))
+
+    def test_equal_and_missing_cash(self):
+        equal = metrics.compute(self.inputs(.5, .5), PROFILE)
+        self.assertEqual(equal['warnings'], [])
+        self.assertEqual(len(equal['tables'][-1]['rows']), 2)
+        result = metrics.compute(dict(self.inputs(.5, .9), cash_benchmark=None), PROFILE)
+        self.assertEqual(len(result['tables'][-1]['columns']), 4)
+        self.assertFalse(warned(result, 'beats cash'))
+        self.assertNotIn('excess_after_tax_trailing_pp', result['values'])
+
+    def test_eligibility_and_single_basis(self):
+        for inputs in (self.inputs(count=3), self.inputs(count=None), self.inputs(50),
+                       dict(self.inputs(), income_currency='USD')):
+            result = metrics.compute(dict(inputs, gross_cash_yield_pct=5), PROFILE)
+            self.assertNotIn('after_tax_yield_run_rate_pct', result['values'])
+        for key in ('income_per_unit_run_rate_annual', 'income_per_unit_trailing_12m'):
+            legacy = dict(WMX, **{key: None})
+            merged = dict(legacy, _provenance=self.inputs()['_provenance'])
+            before, after = metrics.compute(legacy, PROFILE), metrics.compute(merged, PROFILE)
+            for section in ('values', 'rows', 'tables', 'warnings'):
+                self.assertEqual(before[section], after[section])
+
+    def test_franking(self):
+        inputs = dict(self.inputs(), franked_share_pct=100, franking_company_tax_rate_pct=30)
+        v = metrics.compute(inputs, PROFILE)['values']
+        for basis in ('trailing', 'run_rate'):
+            expected = v[f'gross_yield_{basis}_pct'] / .7 * .68 - .23
+            self.assertAlmostEqual(v[f'after_tax_yield_{basis}_pct'], expected, delta=.0001)
+
+
 class TestParse(unittest.TestCase):
     def test_fx_validation(self):
         inputs = dict(WMX, quote_currency='USD', income_currency='USD')

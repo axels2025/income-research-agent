@@ -539,6 +539,8 @@ def merge_figures(inputs, figures):
         inputs[key] = fv
         prov[key] = {'value': fv, 'source': item['source'], 'as_of': item['as_of'],
                      'note': item.get('note', '')[:300]}
+        if key == 'income_per_unit_trailing_12m' and 'count' in item:
+            prov[key]['count'] = item['count']
 
     # Currency metadata belongs to the selected figures, never to a conflicting
     # summary replacement. A summary alone cannot establish an FX observation.
@@ -681,6 +683,11 @@ def summary_prompt(idea, notes, figures=None):
         'example: annualised regular run-rate per unit divided by price first, then trailing '
         'per unit divided by price, then gross cash yield. Label other yields as comparisons '
         'and explain differences. Deduct round-trip costs divided by holding years after tax.\n'
+        'Compare trailing payments with continuation of the latest regular payout. When the '
+        'calculator flags diverging or opposite income bases (gross gap at least 15% of the '
+        'lower yield or only one beats cash after tax and costs), verdict_reason must state '
+        'both after-tax figures and which basis the verdict relies on. Explain exceptional '
+        'payments where evidenced. Neither basis is a forecast.\n'
         'Rules for metrics_inputs: copy numbers from the notes; use null when a number is '
         'unknown and never estimate; percentages are percentage points (5.5 means 5.5%); '
         'per-unit amounts are in dollars, not cents. Choose ONE ongoing, unconditional cash '

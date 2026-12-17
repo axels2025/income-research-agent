@@ -108,6 +108,7 @@ def looks_like_cents(income_per_unit, price):
 
 
 POLICY_GAP_PP = 1.0
+INCOME_DIVERGENCE = 0.15
 
 
 def _pct(x, digits=2):
@@ -512,6 +513,44 @@ def _compute(inputs, profile, report, idea, warnings):
                              'rise with unchanged credit spreads, FX and income. First-order price '
                              'loss only. Excludes convexity, defaults and capital-loss tax effects. '
                              'Illustration only, no forecast or spread sensitivity implied.'})
+
+    # Only merged key figures carry provenance. Secondary prices have already
+    # passed the two-vendor checks in research._secondary_close.
+    if (quote and price and trailing is not None and run_rate is not None
+            and min(trailing, run_rate) >= 0 and payments and payments > 0
+            and payments.is_integer() and isinstance(provenance, dict)
+            and 'price' in provenance and 'income_per_unit_run_rate_annual' in provenance
+            and isinstance(history := provenance.get('income_per_unit_trailing_12m'), dict)
+            and history.get('count') == payments):
+        columns = ['Basis', 'Gross %', 'After tax after costs %',
+                   f'Annual net on {_money(capital, cur)}']
+        if bench_rate is not None:
+            columns.append('After-tax gap to cash (pp)')
+        comparison = []
+        winners = []
+        for key, label in [('trailing', 'Trailing 12 months'), ('run_rate', 'Annualised run-rate')]:
+            y = v[f'gross_yield_{key}_pct']
+            credits = y * f * t / (1 - t) if franking_on else 0.0
+            net = (y + credits) * (1 - m) - cost_drag
+            v[f'after_tax_yield_{key}_pct'] = net
+            cells = [label, _pct(y), _pct(net), _money(capital * net / 100, cur)]
+            if bench_rate is not None:
+                gap = net - v['benchmark_after_tax_pct']
+                v[f'excess_after_tax_{key}_pp'] = gap
+                cells.append(f'{gap:+.2f}')
+                if gap > 0:
+                    winners.append(label)
+            comparison.append(cells)
+        tables.append({'title': f'Income basis comparison (after tax at {m * 100:g}% and costs)',
+                       'columns': columns, 'rows': comparison})
+        if len(winners) == 1:
+            warnings.append(f'Only the {winners[0].lower()} beats cash after tax and costs.')
+        # Same price, so compare amounts directly to avoid division by zero.
+        if trailing != run_rate and max(trailing, run_rate) >= min(trailing, run_rate) * (1 + INCOME_DIVERGENCE):
+            reason = ('the latest payout may be unusually high' if run_rate > trailing else
+                      'possible distribution cut. The run-rate is the more conservative basis')
+            warnings.append(f'Income bases diverge by at least {INCOME_DIVERGENCE:.0%} '
+                            f'of the lower gross yield: {reason}.')
 
     assumptions = [
         f'Single marginal tax rate {m * 100:.0f}% (incl. Medicare levy where relevant); '

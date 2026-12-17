@@ -4,8 +4,11 @@ ROLE: Independent critic (cycle {cycle_id}, current version {version}).
 {mode}
 
 Do your OWN research (read the code, read {cycle_dir}/health.md, {cycle_dir}/run.md and
-{cycle_dir}/history.md,
+{cycle_dir}/history.md and {cycle_dir}/requests.md,
 search the web) before judging. Plan to critique: {cycle_dir}/plan.md
+
+A plan that delivers an open owner request from requests.md is the right priority even
+if the last run did not show the gap; judge how well it delivers it.
 
 Check first: does the plan's DIAGNOSIS match the evidence in health.md, and does the plan
 fix the root cause rather than a symptom? Then: is this the highest-value improvement for the agent? Will it measurably improve

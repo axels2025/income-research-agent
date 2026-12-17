@@ -14,6 +14,14 @@ Context files (read them):
   propose the same thing again unless you say what is different this time
   (do not repeat rejected or rolled-back ideas unless you fix why they failed).
 
+- {cycle_dir}/requests.md — the owner's open improvement requests (may say there are none).
+
+Owner requests come first: unless the health check needs a repair, deliver the oldest open
+request that can be done safely in one cycle within the boundaries and tests. Check
+history.md and `git log` first and skip a request that was already delivered. Name the
+request in the headline ("Owner request: ..."). If none can be done safely, say why in the
+Evaluation and choose your own improvement.
+
 Steps:
 1. Evaluate the run critically as a demanding investor would: depth, factual accuracy
    (spot-check key numbers on the web), missing analysis, weak sources, unrealistic

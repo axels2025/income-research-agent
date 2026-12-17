@@ -9,6 +9,30 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def owner_request(path, text=None, today=None):
+    """Append an owner improvement request (an open checklist item) or list them.
+
+    The file lives in data/, outside git and the cycle worktrees, so cycles read it
+    (copied into each cycle folder) but cannot edit it. Tick an item ([x]) when done.
+    """
+    import datetime as dt
+
+    path = Path(path)
+    if text and text.strip():
+        day = (today or dt.date.today()).isoformat()
+        new = not path.exists()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open('a') as handle:
+            if new:
+                handle.write('# Owner improvement requests\n\n'
+                             'Open items are "- [ ]"; tick done ones as "- [x]".\n\n')
+            handle.write(f'- [ ] {day}: {" ".join(text.split())}\n')
+        print(f'Request saved in {path}; the next improvement cycle considers it first.')
+        return 0
+    print(path.read_text() if path.exists() else 'No requests yet. Add one: ./agent request "..."')
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog='agent', description='Income ideas research agent')
     parser.add_argument('--config', default=str(ROOT / 'config' / 'agent.toml'))
@@ -30,6 +54,9 @@ def main(argv=None):
     retry.add_argument('task_id', type=int)
     report = sub.add_parser('report', help='Print an idea\'s Markdown report')
     report.add_argument('idea_id', type=int)
+    request = sub.add_parser('request', help='Suggest an improvement for the self-improvement cycles '
+                                             '(no text: list your requests)')
+    request.add_argument('text', nargs='?')
     sub.add_parser('doctor', help='Check configuration (no model call)')
     sub.add_parser('telegram-setup', help='Find your chat with the bot, save it, send a test message')
     digest = sub.add_parser('digest', help='Print the daily digest (add --send to send it now)')
@@ -39,6 +66,8 @@ def main(argv=None):
     from income_agent.settings import load_settings
     from income_agent.state import open_db
 
+    if args.command == 'request':
+        return owner_request(Path(args.db).parent / 'owner-requests.md', args.text)
     config = load_settings(args.config)
     if args.command == 'dashboard':
         from income_agent.dashboard import serve

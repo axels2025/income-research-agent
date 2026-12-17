@@ -55,6 +55,7 @@ SETTINGS = dict(
 UPDATE_STATE = DATA / 'supervisor_update.json'  # read by the protected launcher
 TIMEOUTS = {'plan': 2700, 'critique': 2100, 'implement': 3600, 'fix': 2400, 'review': 2100, 'judge': 1500}
 # Held-out benchmark (see docs/self-improvement-practices.md).
+REQUESTS = DATA / 'owner-requests.md'  # owner's improvement requests (`./agent request`), outside git
 GOLDEN = DATA / 'eval' / 'golden.json'  # outside worktrees and git: cycles cannot see or edit it
 DEFAULT_GOLDEN = [61, 54, 62, 13, 55, 8]
 BENCH_TOLERANCE = 5.0     # composite points a candidate may lose before it is rejected
@@ -350,6 +351,18 @@ def quality_evidence(db, imp, cycle_dir):
     except sqlite3.OperationalError:
         pass
     return '\n\n'.join(out)
+
+
+def owner_requests_markdown(path=None):
+    """The owner's open improvement requests ("- [ ]" items) for the planner and critic."""
+    path = Path(path) if path else REQUESTS
+    try:
+        open_items = [line for line in path.read_text().splitlines() if line.lstrip().startswith('- [ ]')]
+    except OSError:
+        open_items = []
+    if not open_items:
+        return '# Owner requests\n\nNo open owner requests.\n'
+    return '# Owner requests (oldest first)\n\n' + '\n'.join(open_items) + '\n'
 
 
 def lessons_markdown(rows):
@@ -747,6 +760,7 @@ class Supervisor:
                 (cycle_dir / 'run.md').write_text(idea_run_markdown(db, idea_id) if idea_id
                                                   else 'No completed research run yet.')
                 (cycle_dir / 'history.md').write_text(history_markdown(db))
+                (cycle_dir / 'requests.md').write_text(owner_requests_markdown())
             if not (cycle_dir / 'health.md').exists():
                 if health is None:
                     health = health_report(db, self.children.crashes)[1]

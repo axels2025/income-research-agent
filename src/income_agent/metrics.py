@@ -229,6 +229,18 @@ def _compute(inputs, profile, report, idea, warnings):
     payoff = str(inputs.get('payoff_type') or 'linear').strip().lower()
     category = str((idea or {}).get('category') or '').strip().lower()
     short_option = payoff == 'short_option' or category == 'options'
+    treatment = inputs.get('benefit_tax_treatment')
+    provenance = inputs.get('_provenance')
+    proof = provenance.get('benefit_tax_treatment') if isinstance(provenance, dict) else None
+    avoided = (treatment == 'avoided_private_cost' and isinstance(proof, dict)
+               and proof.get('value') == treatment and gross_input is not None
+               and payments == 0 and not short_option
+               and (inputs.get('franked_share_pct') is None or franked == 0)
+               and all(inputs.get(k) is None for k in (
+                   'price', 'income_per_unit_trailing_12m', 'income_per_unit_run_rate_annual')))
+    if treatment not in (None, 'taxable') and not avoided:
+        warnings.append('Unsupported benefit_tax_treatment for these inputs. Using taxable.')
+    benefit_rate = 0 if avoided else m
 
     # ---- plausibility checks (never rescale) -------------------------------------
     def fraction_check(name, value):
@@ -288,8 +300,8 @@ def _compute(inputs, profile, report, idea, warnings):
         v['net_yield_before_tax_pct'] = gross - cost_drag
         v['franking_credit_pct'] = credit
         v['grossed_up_yield_pct'] = grossed
-        v['after_tax_yield_before_costs_pct'] = grossed * (1 - m)
-        v['after_tax_yield_pct'] = grossed * (1 - m) - cost_drag
+        v['after_tax_yield_before_costs_pct'] = grossed * (1 - benefit_rate)
+        v['after_tax_yield_pct'] = v['after_tax_yield_before_costs_pct'] - cost_drag
         v['cash_per_year'] = capital * gross / 100
         v['cash_per_month'] = v['cash_per_year'] / 12
         if payments and payments > 0:
@@ -338,7 +350,7 @@ def _compute(inputs, profile, report, idea, warnings):
     if short_option:
         warnings.append('Option-selling payoff: break-even depends on strike/premium; see notes. '
                         'Break-even prices and the price grid are skipped.')
-    elif gross is not None:
+    elif gross is not None and not avoided:
         v['breakeven_fall_vs_zero_pct'] = v['after_tax_yield_pct'] * holding
         if price is not None:
             v['breakeven_price_vs_zero'] = price * (1 - v['breakeven_fall_vs_zero_pct'] / 100)
@@ -356,12 +368,13 @@ def _compute(inputs, profile, report, idea, warnings):
             columns += ['Cash after tax %', 'Excess over cash after tax (pp)']
         rows = []
         for r in rates:
-            ay = grossed * (1 - r) - cost_drag
+            ay = grossed * (1 if avoided else 1 - r) - cost_drag
             row = [f'{r * 100:.0f}%', _pct(ay)]
             if bench_rate is not None:
                 row += [_pct(bench_rate * (1 - r)), _pct(ay - bench_rate * (1 - r))]
             rows.append(row)
-        tables.append({'title': 'Tax-rate sensitivity (after tax; franking refunded in full)',
+        tables.append({'title': 'Cash tax-rate sensitivity' if avoided else
+                       'Tax-rate sensitivity (after tax; franking refunded in full)',
                        'columns': columns, 'rows': rows})
 
         if scenarios:
@@ -372,7 +385,7 @@ def _compute(inputs, profile, report, idea, warnings):
                 i = num(s.get('income_change_pct')) or 0.0
                 income_factor = max(0.0, 1 + i / 100)
                 before = capital * (c + gross * income_factor - cost_drag) / 100
-                after = capital * (c + grossed * (1 - m) * income_factor - cost_drag) / 100
+                after = capital * (c + v['after_tax_yield_before_costs_pct'] * income_factor - cost_drag) / 100
                 row = [str(s.get('name') or 'Scenario')[:80], _pct(c, 1), _pct(i, 1),
                        _money(before, cur), _money(after, cur)]
                 if bench_rate is not None:
@@ -383,10 +396,12 @@ def _compute(inputs, profile, report, idea, warnings):
                        f'Total return after tax at {m * 100:.0f}%']
             if bench_rate is not None:
                 columns.append('After-tax gap to cash')
+                if avoided:
+                    columns[-1] += ' (cash rate held constant)'
             tables.append({'title': 'Stress scenarios (capital losses not tax-deductible)',
                            'columns': columns, 'rows': rows})
 
-        if not short_option:
+        if not short_option and not avoided:
             rows = []
             for inc in GRID_INCOME_CHANGES:
                 row = [f'Income {inc:+d}%' if inc else 'Income unchanged']
@@ -468,6 +483,9 @@ def _compute(inputs, profile, report, idea, warnings):
     ]
     rows = []
     for label, key, unit, basis in spec:
+        if avoided:
+            label = label.replace('Cash income', 'Interest avoided (not a cash distribution)')
+            label = label.replace('Gross cash yield used', 'Interest avoided as % of capital')
         x = v.get(key)
         if x is None:
             continue
@@ -558,6 +576,9 @@ def _compute(inputs, profile, report, idea, warnings):
         'Trading costs are not tax-deductible; capital losses are not offset against income '
         '(conservative). Capital-gains tax is not modelled.',
     ]
+    if avoided:
+        assumptions.append('Avoided private interest is untaxed. Cash benchmark taxed at '
+                           f'the marginal rate. {proof.get("note", "")}')
     if franking_on:
         assumptions.append('Franking credits are refunded in full, even at a 0% tax rate — true only '
                            'for Australian tax residents who meet the 45-day holding-period rule.')
@@ -566,7 +587,7 @@ def _compute(inputs, profile, report, idea, warnings):
                            'captured by these figures.')
     assumptions += sizing + tr_assumptions
 
-    if (re.search(r'\baustralia(?:n)?\b', jurisdiction, re.I)
+    if (not avoided and re.search(r'\baustralia(?:n)?\b', jurisdiction, re.I)
             and gross is not None and bench_rate is not None and 0 <= m < 1
             and num(profile.get('marginal_tax_rate')) is not None):
         if not 0 < t < 1:

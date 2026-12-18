@@ -49,6 +49,9 @@ STEPS = [
     (
         'risks',
         'Risks & stress tests',
+        'If benefit stops or drops above a contractual balance, give the limit, marginal '
+        'return on the next dollar and reallocation trigger within the first 3,000 '
+        'characters. Exclude deposit insurance limits and general fund capacity. '
         'Stress-test it: what happened in 2008, March 2020 and 2022 (or the closest '
         'equivalents)? Maximum drawdown, tail risk, margin calls and forced liquidation, '
         'liquidity, counterparty, rate and currency risk, sequence risk for someone living on '
@@ -120,6 +123,11 @@ STEPS = [
         'source, security, currency and payments with second_ prefixes for another vendor '
         'domain. Require identical trailing-year dates and amounts within 0.005 quote units '
         'each. Leave run rate null. Code sums and annualises only a confirmed regular latest payment.\n'
+        '- Optional benefit_tax_treatment defaults to taxable. Only for avoided private '
+        'non-deductible interest use {"value":"avoided_private_cost","source":"https://...",'
+        '"as_of":"YYYY-MM-DD","note":"short tax reason for this investor"}. Prefer a tax '
+        'authority. Supply gross_cash_yield_pct and payments_per_year 0. Never use for '
+        'securities including US municipal bonds.\n'
         '- gross_cash_yield_pct: only when the idea has no unit price (e.g. a fund or deposit '
         'quoted as a yield); else null.\n'
         '- round_trip_cost_pct: brokerage + spreads to buy and sell once on the stated capital.\n'
@@ -488,6 +496,28 @@ def _secondary_income(raw, data, price):
     return result, ''
 
 
+TREATMENT = 'benefit_tax_treatment'
+
+
+def _treatment(item):
+    from datetime import date
+
+    if not isinstance(item, dict):
+        return None
+    stamp = _as_of(item.get('as_of'))
+    try:
+        date.fromisoformat(stamp + ('-01' if len(stamp) == 7 else ''))
+    except ValueError:
+        return None
+    note = item.get('note')
+    source = _https(item.get('source'))
+    if (item.get('value') in ('taxable', 'avoided_private_cost')
+            and re.match(r'https://[\w.-]+', source)
+            and stamp == item.get('as_of')
+            and isinstance(note, str) and 0 < len(note.strip()) <= 300):
+        return {k: item[k] for k in ('value', 'source', 'as_of', 'note')}
+
+
 def _parse_figures(text):
     data = extract_json(str(text or ''))
     fields, warnings = {}, []
@@ -554,6 +584,12 @@ def _parse_figures(text):
              f'sums {t12["count"]:g} declarations but payments_per_year is {payments:g} '
              '(double-counted or missing payout?)')
     out = {'fields': fields}
+    if data.get(TREATMENT) is not None:
+        treatment = _treatment(data[TREATMENT])
+        if treatment:
+            out[TREATMENT] = treatment
+        else:
+            warnings.append('Invalid benefit_tax_treatment evidence. Using taxable.')
     if fallback:
         out['secondary_income_attempted'] = True
         fields.pop('gross_cash_yield_pct', None)
@@ -733,6 +769,13 @@ def merge_figures(inputs, figures):
             inputs['track_record'] = {k: x for k, x in ft.items() if k != 'as_of'}
             prov['track_record'] = {'value': f'{ft["name"]} {ft["start"]} to {ft["end"]}'.strip(),
                                     'source': ft['url'], 'as_of': ft['as_of'], 'note': ''}
+    claim = inputs.pop(TREATMENT, None)
+    treatment = _treatment(figures.get(TREATMENT))
+    if treatment:
+        prov[TREATMENT] = treatment
+        inputs[TREATMENT] = treatment['value']
+    elif figures.get(TREATMENT) is not None or claim not in (None, 'taxable'):
+        warnings.append('Unsupported benefit_tax_treatment. Using taxable.')
     if prov:
         inputs['_provenance'] = prov
     return inputs, warnings

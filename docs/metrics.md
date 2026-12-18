@@ -1,5 +1,22 @@
 # Computed key numbers (`src/income_agent/metrics.py`)
 
+## Private interest savings
+
+`benefit_tax_treatment` defaults to `taxable`. Only the figures stage can supply
+`avoided_private_cost` with an HTTPS source (prefer the tax authority), an
+as_of date and a short note explaining why the interest is private and
+non-deductible. A foreign security's local tax exemption does not qualify.
+The calculator requires gross_cash_yield_pct, zero payments per year, no
+price, per-unit income or franking, and no short option. Unsupported claims
+trigger a warning and ordinary taxation.
+
+The annual benefit equals interest saved less annual cost drag. Only cash
+benchmark income takes the marginal tax haircut. Stress gaps hold that cash
+rate constant. Price break-evens, price grids and franking thresholds do
+not apply. Monthly savings represent an annual average, not a payout.
+
+## Ordinary income
+
 For Australian profiles with a stated marginal fraction 0 ≤ m < 1, positive gross
 yield y and after-tax cash benchmark b, the required usable franked fraction is
 `max(0, ((b + c) / (y * (1 - m)) - 1) * (1 - t) / t)`. Here c is round-trip

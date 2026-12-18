@@ -145,10 +145,49 @@ class TestForex(Base):
             'cae0a17034cde908dea59209248b6bcdcb9957812e3ed76b84301daf0606624e',
             '1334952aeda4392721c45a7ea201120e86de7d6a553d1c1adf5e667056a7d508'])
 
+    def test_forex_isolation(self):
+        from income_agent import forex
+        examples = [('Digital Realty data-centre rent (NYSE: DLR)', 'Data-centre and colocation rents fund a quarterly REIT dividend, but the common shares also carry development, power availability and refinancing risk. At unchanged FX and payout, AUD 100k would generate about AUD 758 a quarter gross or AUD 516 net at 32% if fully taxable and foreign withholding is fully creditable. A financing or leasing downturn could force a dividend cut and a deep equity drawdown; the payout is too modest to make this a defensive income holding.'),
+                    ('Quarterly long SPX box spreads', 'With IBKR options permissions, a fully funded long box entered as one package in European-style, cash-settled SPX options locks in a USD payoff at expiry; each quarter, only the payoff above the original debit and costs is income, and the rest is returned capital. A stronger AUD can turn a positive USD return into an AUD loss, while early exit can be costly and entering or unwinding the legs separately creates unintended market exposure. Per AUD 100k, net income is unknown without an executable quote, an FX plan and confirmation of Australian tax treatment; unattractive if it cannot beat simpler fixed income after those costs.'),
+                    ('iShares downgraded corporate bonds (Nasdaq: FALN)', "FALN buys bonds that were formerly investment grade but are now rated high yield; their old ratings do not protect against default. The trailing payout equates to about AUD 396 per month after 32% tax per AUD 100,000 if repeated, assuming flat FX and full credit for any withholding, but recession-driven defaults and wider credit spreads can produce losses well in excess of a year's income, compounded if the USD weakens.")]
+        for title, summary in examples:
+            idea = dict(title=title, summary=summary)
+            self.assertFalse(forex.eligible(idea))
+            prompts = [research.step_prompt(self.config, idea, key, [], '', True)
+                       for key in research.STEP_KEYS]
+            prompts.extend(research.summary_prompt(idea, []))
+            for prompt in prompts:
+                for instruction in [*forex.STAGES.values(), forex.SUMMARY]:
+                    self.assertNotIn(instruction, prompt)
+        with self.db:
+            upsert_idea(self.db, dict(title=examples[0][0], summary=examples[0][1]), origin='owner')
+        backend = FakeBackend(summary=dict(verdict='avoid'), figures_note='No evidence')
+        self.worker(backend).tick(max_tasks=10)
+        self.assertGreaterEqual(len(backend.calls), 8)
+        for prompt, _ in backend.calls[1:8]:
+            for instruction in [*forex.STAGES.values(), forex.SUMMARY]:
+                self.assertNotIn(instruction, prompt)
+
+    def test_trading_context(self):
+        from income_agent import forex
+        for phrase in ['FX', 'forex', 'EUR/USD', 'Covered-call strategy with AUD/USD movements',
+                       'Trading costs and FX conversion fees', 'A systematic ETF strategy at unchanged FX',
+                       'AUD/USD trends could reduce income', 'forex conversion fees', 'forex movements',
+                       'forex costs', 'FX trading costs', 'BDC/CEF income strategy', 'ETF/LIC strategy',
+                       'fully funded account', 'cash-funded account', 'trend-following ETF with FX risk',
+                       'exposed to a yen carry trade unwind', 'stable FX system', 'FX. Trading',
+                       'FX with signals', 'FX and trading', 'FX at trading', 'FX after trading']:
+            self.assertFalse(forex.eligible(dict(summary=phrase)), phrase)
+        for phrase in ['FX system', 'EUR/USD strategy', 'Grid EA on EURUSD', 'trades EUR/USD',
+                       'trading forex', 'forex trading', 'systematic currency trading',
+                       'currency carry strategy', 'funded trader', 'funded-account challenge',
+                       'forex system with AUD/USD risk and FX costs', 'verified Myfxbook accounts']:
+            self.assertTrue(forex.eligible(dict(title=phrase)), phrase)
+
     def test_forex(self):
         from income_agent import forex
         for title in ['myfxbook-verified EUR/USD trend system', 'FTMO funded-account payouts',
-                      'Forex course', 'FX', 'EUR/USD trend', 'currency carry trade']:
+                      'Forex course', 'EUR/USD trend', 'currency carry trade']:
             self.assertTrue(forex.eligible(dict(summary=title)))
         for title in ['currency', 'currency-hedged', 'AUD/USD risk', 'FX risk', 'Netflix']:
             self.assertFalse(forex.eligible(dict(title=title)))

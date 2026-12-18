@@ -3,16 +3,27 @@
 import re
 
 
+_CODE = r'(?:USD|EUR|JPY|GBP|AUD|NZD|CAD|CHF|SEK|NOK|SGD|HKD|CNH|MXN|ZAR)'
+_PAIR = rf'{_CODE}/?{_CODE}'
+_MARKET = rf'(?:forex|fx|{_PAIR}|currency[ -]+pairs?)'
+_INCIDENTAL = re.compile(
+    rf'\b(?:(?:unchanged|flat|stable)[ -]+{_MARKET}|'
+    rf'{_MARKET}[ -]+(?:(?:currency|trading)[ -]+)?'
+    r'(?:risks?|exposures?|hedg\w*|conversions?|fees?|costs?|spreads?|rates?|movements?))\b', re.I)
+_SYSTEM = re.compile(
+    rf'\b(?:{_MARKET}[ -]+(?:(?:trend|grid|carry|algorithmic|trading)[ -]+){{0,2}}'
+    r'(?:trading|systems?|strateg(?:y|ies)|signals?|scalping|robots?|EAs?|courses?)|'
+    rf'{_PAIR}[ -]+trend|trades?[ -]+{_MARKET}|trading[ -]+{_MARKET}|EA on {_MARKET}|'
+    r'systematic currency trading|currency carry (?:trade|strategy)|myfxbook|'
+    r'funded[ -]+(?:accounts?[ -]+(?:payouts?|challenges?)|traders?)|'
+    r'prop(?:rietary)?[ -]+(?:trading[ -]+)?firms?)\b', re.I)
+
+
 def eligible(idea):
     for field in ('title', 'summary'):
-        text = str(idea.get(field) or '')
-        text = re.sub(r'\b(?:forex|fx|[a-z]{3}/[a-z]{3})[ -]+(?:currency[ -]+)?'
-                      r'(?:risk|exposure|hedg\w*)\b', '', text, flags=re.I)
-        if re.search(r'\b(?:forex|fx|currency[ -]+pairs?|myfxbook|funded[ -]+accounts?|'
-                     r'prop(?:rietary)?[ -]+(?:trading[ -]+)?firms?|'
-                     r'currenc(?:y|ies)[ -]+carry[ -]+trade)\b', text, re.I):
-            return True
-        if re.search(r'\b(?!ETF/|ETN/)[A-Z]{3}/(?!ETF\b|ETN\b)[A-Z]{3}\b', text):
+        # Leave a boundary so removing a disclosure cannot join unrelated words.
+        text = _INCIDENTAL.sub('.', str(idea.get(field) or ''))
+        if _SYSTEM.search(text):
             return True
     return False
 

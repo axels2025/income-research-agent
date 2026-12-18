@@ -83,7 +83,7 @@ STEPS = [
         'Units: percentages as percentage points (4.85, not 0.0485); money per unit in the '
         'quote currency in dollars, not cents (0.0812, not 8.12).\n'
         '- price: latest unit price or NAV, with its date.\n'
-        'Add tier "primary" to price when sourced directly. Sole exception to the aggregator '
+        'Add tier "primary" to price when sourced directly. Price exception to the aggregator '
         'rule: only for the latest unadjusted closing price of an exchange-listed security '
         'when no exchange or issuer page shows a dated close, use tier "secondary". '
         'Never use Adj Close, intraday quotes or conflicting primary evidence. Inside price '
@@ -112,6 +112,14 @@ STEPS = [
         'month, no missing quarter).\n'
         '- income_per_unit_run_rate_annual: latest regular payout x payments per year, '
         'excluding one-off, special or year-end top-up payouts (name them in "note").\n'
+        'Distribution exception: search issuer and exchange (including ASX) announcements '
+        'first. Only if declarations are unavailable and no primary evidence conflicts, '
+        'replace the trailing object with tier "secondary", source (https), security '
+        '(exchange:ticker), currency (quote ISO), payments (list of [YYYY-MM-DD ex-date '
+        'string, numeric cash per unit, special boolean or null if uncertain]). Repeat '
+        'source, security, currency and payments with second_ prefixes for another vendor '
+        'domain. Require identical trailing-year dates and amounts within 0.005 quote units '
+        'each. Leave run rate null. Code sums and annualises only a confirmed regular latest payment.\n'
         '- gross_cash_yield_pct: only when the idea has no unit price (e.g. a fund or deposit '
         'quoted as a yield); else null.\n'
         '- round_trip_cost_pct: brokerage + spreads to buy and sell once on the stated capital.\n'
@@ -395,6 +403,68 @@ def _secondary_close(raw, quote):
     return dict(a, tier='secondary', **{'second_' + k: v for k, v in b.items()}), ''
 
 
+TRAILING = 'income_per_unit_trailing_12m'
+RUN_RATE = 'income_per_unit_run_rate_annual'
+
+
+def _secondary_income(raw, data, price):
+    today = date.today()
+    try:
+        cutoff = today.replace(year=today.year - 1)
+    except ValueError:  # February 29
+        cutoff = today.replace(year=today.year - 1, day=28)
+    frequency = _value(data.get('payments_per_year'))
+    domains = set()
+    books = []
+    for prefix in ('', 'second_'):
+        domain = _vendor_domain(raw.get(prefix + 'source'))
+        if not domain or domain in domains:
+            return {}, 'requires distinct https vendor domains'
+        domains.add(domain)
+        security = raw.get(prefix + 'security')
+        if (not isinstance(security, str) or not re.fullmatch(r'[^:\s]+:[^:\s]+', security)
+                or security != raw.get('security') or security != price.get('security', security)):
+            return {}, 'security mismatch'
+        currency = raw.get(prefix + 'currency')
+        if (not isinstance(currency, str) or not re.fullmatch('[A-Z]{3}', currency)
+                or currency != data.get('quote_currency')
+                or currency != data.get('income_currency', currency)):
+            return {}, 'currency mismatch'
+        rows = raw.get(prefix + 'payments')
+        if not isinstance(rows, list) or not rows or len(rows) != frequency:
+            return {}, 'payment count differs from payments_per_year'
+        book = {}
+        for row in rows:
+            if not isinstance(row, list) or len(row) != 3:
+                return {}, 'invalid payment record'
+            stamp, amount, special = row
+            try:
+                day = date.fromisoformat(str(stamp))
+            except ValueError:
+                return {}, 'invalid ex-date'
+            if stamp != day.isoformat() or day in book or not cutoff < day <= today:
+                return {}, 'duplicate, stale or future ex-date'
+            if type(amount) not in (int, float) or not 0 < amount < 1e100:
+                return {}, 'invalid payment amount'
+            book[day] = Decimal(str(amount)), special
+        books.append(book)
+    a, b = books
+    if a.keys() != b.keys():
+        return {}, 'ex-dates differ'
+    if any(abs(a[d][0] - b[d][0]) > Decimal('0.005') for d in a):
+        return {}, 'payment amounts exceed tolerance'
+    latest = max(a)
+    meta = dict(tier='secondary', source=raw['source'], second_source=raw['second_source'],
+                security=security, currency=currency, as_of=today.isoformat())
+    total = min(sum(value for value, _ in book.values()) for book in books)
+    result = {TRAILING: dict(meta, value=float(total), count=len(a))}
+    if all(book[latest][1] is False for book in books):
+        regular = min(book[latest][0] for book in books)
+        result[RUN_RATE] = dict(meta, value=float(regular * len(a)), count=1,
+                                as_of=latest.isoformat())
+    return result, ''
+
+
 def _parse_figures(text):
     data = extract_json(str(text or ''))
     fields, warnings = {}, []
@@ -403,8 +473,23 @@ def _parse_figures(text):
         fields.pop(key, None)
         warnings.append(f'Key figure {key} {why}; not used.')
 
+    fallback = False
     for key in FIGURE_FIELDS:
         raw = data.get(key)
+        if key in (TRAILING, RUN_RATE) and isinstance(raw, dict) and raw.get('tier', 'primary') != 'primary':
+            fallback = True
+            if key != TRAILING or raw['tier'] != 'secondary':
+                drop(key, 'unsupported income tier or standalone secondary run rate')
+            else:
+                records, reason = _secondary_income(raw, data, fields.get('price', {}))
+                if reason:
+                    drop(key, reason)
+                else:
+                    fields.update(records)
+                    data['income_currency'] = raw['currency']
+            continue
+        if key == RUN_RATE and fallback:
+            continue
         if key == 'price' and isinstance(raw, dict) and raw.get('tier', 'primary') != 'primary':
             if raw['tier'] != 'secondary':
                 drop(key, 'has unknown tier')
@@ -446,6 +531,11 @@ def _parse_figures(text):
              f'sums {t12["count"]:g} declarations but payments_per_year is {payments:g} '
              '(double-counted or missing payout?)')
     out = {'fields': fields}
+    if fallback:
+        out['secondary_income_attempted'] = True
+        fields.pop('gross_cash_yield_pct', None)
+        if TRAILING not in fields:
+            fields.pop(RUN_RATE, None)
     raw_price = data.get('price')
     if isinstance(raw_price, dict) and raw_price.get('tier', 'primary') != 'primary' and price is None:
         out['price_rejected'] = True
@@ -515,6 +605,8 @@ def merge_figures(inputs, figures):
     warnings = [str(w) for w in (figures.get('warnings') or []) + (figures.get('discrepancies') or [])]
     own = inputs.get('input_sources') if isinstance(inputs.get('input_sources'), dict) else {}
     prov = {}
+    if figures.get('secondary_income_attempted'):
+        inputs.update({TRAILING: None, RUN_RATE: None, 'gross_cash_yield_pct': None})
     if figures.get('price_rejected'):
         inputs['price'] = None
         inputs['gross_cash_yield_pct'] = None
@@ -530,6 +622,14 @@ def merge_figures(inputs, figures):
             continue
         fv, sv, s_src = item['value'], metrics.num(inputs.get(key)), _https(own.get(key))
         where = f'{item["source"]}, as of {item["as_of"]}'
+        if key in (TRAILING, RUN_RATE) and item.get('tier') == 'secondary':
+            inputs[key] = fv
+            prov[key] = dict(item)
+            if key == TRAILING:
+                warnings.append(f'Secondary cash distributions ({item["source"]}, '
+                                f'{item["second_source"]}) not confirmed by issuer. '
+                                'Vendors may share an upstream feed.')
+            continue
         if key == 'price' and item.get('tier') == 'secondary':
             if sv is not None and s_src and s_src not in (item['source'], item['second_source']):
                 warnings.append('Summary cites another price source. Secondary close omitted.')
@@ -689,6 +789,7 @@ def summary_prompt(idea, notes, figures=None):
     stage) go in their own <key_figures> block; the JSON is removed from that note's
     prose so it is not sent twice."""
     key_figures = figures_for_prompt(figures)
+    has_income = any(key in (figures or {}).get('fields', {}) for key in (TRAILING, RUN_RATE))
     task = (
         'Task: produce the executive summary of a completed research file on one income idea. '
         'Be decisive and honest. Use only figures found in the research notes.\n'
@@ -719,7 +820,13 @@ def summary_prompt(idea, notes, figures=None):
         + ('Rules for key_figures: A secondary price is the higher of two vendor closes. '
            'Label it secondary, cite both vendors and never claim exchange confirmation. '
            'Without a key price do not present a price-derived yield as verified. '
-           'Otherwise <key_figures> holds figures verified with a primary source '
+           'For secondary income cite both vendors, disclose no issuer confirmation and '
+           'possible shared feed. Never restore omitted secondary inputs. '
+           + ('For a distributing fund, base expected_range on '
+           'cash distributions per unit. Portfolio dividend yield is not investor income. '
+           'Never deduct fund fees again from paid distributions. Explain deviations with evidence. '
+              if has_income else '')
+           + 'Other primary figures in <key_figures> require a primary source '
            'and a date. Copy metrics_inputs (price, income per unit, payments, costs, '
            'cash_benchmark, track_record) from key_figures first; a figure there with a source '
            'is not "unknown", so do not list it as an open question. A declared payout whose '

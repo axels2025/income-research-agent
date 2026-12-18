@@ -142,8 +142,8 @@ class TestForex(Base):
                 parts.extend(research.summary_prompt(idea, []))
             hashes.append(hashlib.sha256(json.dumps(parts).encode()).hexdigest())
         self.assertEqual(hashes, [
-            'cae0a17034cde908dea59209248b6bcdcb9957812e3ed76b84301daf0606624e',
-            '1334952aeda4392721c45a7ea201120e86de7d6a553d1c1adf5e667056a7d508'])
+            'b65518495317064598a05f9ad3afeb8a6ff6289cd6c7b0984ba7f7ee409b4f19',
+            'd88b22bfb0e413ec7c1e472a6061feca44dcec119d8ed145a09a38c422613de3'])
 
     def test_forex_isolation(self):
         from income_agent import forex
@@ -722,6 +722,61 @@ def figures_text(**changes):
     data = json.loads(json.dumps(FIGURES))
     data.update(changes)
     return '```json\n' + json.dumps(data) + '\n```'
+
+
+class TestSecondaryIncome(unittest.TestCase):
+    def setUp(self):
+        self.rows = [[(date.today() - timedelta(days=i)).isoformat(), .19, False]
+                     for i in (10, 100, 190, 280)]
+
+    def calculate(self, **changes):
+        raw = dict(tier='secondary', source='https://a.example', second_source='https://b.example',
+                   currency='AUD', second_currency='AUD', security='ASX:IFRA',
+                   second_security='ASX:IFRA', payments=self.rows, second_payments=self.rows)
+        raw.update(changes)
+        meta = dict(source='https://issuer.example', as_of=date.today().isoformat())
+        data = dict(quote_currency='AUD', income_currency='AUD', price=dict(meta, value=25.30),
+                    payments_per_year=dict(meta, value=4), income_per_unit_trailing_12m=raw,
+                    cash_benchmark=dict(meta, name='Savings', rate_pct=5.5))
+        figures = research.parse_figures(json.dumps(data))
+        inputs = dict(capital=100000, income_per_unit_trailing_12m=.9,
+                      income_per_unit_run_rate_annual=.9, gross_cash_yield_pct=6)
+        backend = FakeBackend(summary={'metrics_inputs': inputs})
+        idea = {'title': 'IFRA'}
+        answer = backend.complete(*research.summary_prompt(idea, [], figures))
+        profile = dict(currency='AUD', marginal_tax_rate=.32)
+        return research.parse_summary(answer.text, [], profile, idea, figures)['metrics']
+
+    def test_ifra(self):
+        result = self.calculate()
+        v = result['values']
+        self.assertAlmostEqual(v['gross_yield_trailing_pct'], 3.004, places=3)
+        self.assertAlmostEqual(v['after_tax_yield_pct'], 2.043, places=3)
+        self.assertAlmostEqual(v['excess_after_tax_pp'], -1.697, places=3)
+        self.assertIn('breakeven_price_vs_cash', v)
+        self.assertTrue(result['tables'])
+        self.assertIn('not confirmed by issuer', ' '.join(result['warnings']))
+        item = result['inputs']['_provenance'][research.TRAILING]
+        self.assertEqual((item['tier'], item['count'], item['value']), ('secondary', 4, .76))
+        self.assertEqual(item['second_source'], 'https://b.example')
+
+    def test_special_and_rounding(self):
+        rows = [[self.rows[0][0], .185, True]] + self.rows[1:]
+        inputs = self.calculate(second_payments=rows)['inputs']
+        self.assertEqual(inputs[research.TRAILING], .755)
+        self.assertIsNone(inputs.get(research.RUN_RATE))
+
+    def test_rejections(self):
+        future = (date.today() + timedelta(days=1)).isoformat()
+        for changes in [dict(second_source='https://sub.a.example'), dict(second_currency='USD'),
+                        dict(second_security='ASX:OTHER'), dict(second_payments=self.rows[1:]),
+                        dict(second_payments=self.rows[1:] + [self.rows[1]]),
+                        dict(second_payments=self.rows[1:] + [[future, .19, False]]),
+                        dict(second_payments=self.rows[1:] + [[self.rows[0][0], .2, False]])]:
+            with self.subTest(changes=changes):
+                result = self.calculate(**changes)
+                self.assertIn('not used', ' '.join(result['warnings']))
+                self.assertNotIn('after_tax_yield_pct', result['values'])
 
 
 class TestSecondaryClose(unittest.TestCase):

@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 import json
 import re
 
-from income_agent import affo, dividend_coverage, metrics, expiry
+from income_agent import affo, dividend_coverage, metrics, expiry, forex
 from income_agent.state import clean_sources
 
 STEPS = [
@@ -207,6 +207,9 @@ def discovery_prompt(config, digest_text, existing_titles, web):
         'current relevance and credible public evidence. Include conservative ideas, and '
         'include popular-but-risky ones only if you score them honestly.',
     ]
+    parts.append(forex.DISCOVERY)
+    if web:
+        parts.extend(q for q in d.get('queries', []) if q.lower().startswith('forex '))
     if d['themes']:
         parts.append('Themes the investor is interested in: ' + '; '.join(d['themes']))
     if d['seed_ideas']:
@@ -258,6 +261,8 @@ def step_prompt(config, idea, step_key, prior_notes, digest_text, web):
     task = task.replace('{jurisdiction}', str(config['profile']['jurisdiction']))
     parts = [idea_brief(idea), f'Research date: {date.today().isoformat()}',
              f'Research stage: {label}\n{task}']
+    if forex.eligible(idea):
+        parts.append(forex.STAGES[step_key])
     if step_key in ('mechanics', 'evidence') and dividend_coverage.eligible(idea):
         parts.append(dividend_coverage.FORMAT + (
             'Use issuer earnings releases.' if step_key == 'mechanics' else
@@ -768,6 +773,8 @@ def summary_prompt(idea, notes, figures=None):
                  'conflicting omit trailing ratios. Label ratios with exact status and end '
                  'date, distinguish interim data, cite filings and discuss competing uses of cash.')
         data += '\nFCF check output:\n' + cash
+    if forex.eligible(idea):
+        task += '\n' + forex.SUMMARY
     return task, data
 
 

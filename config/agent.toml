@@ -46,6 +46,7 @@ baseline_ideas = [
   "Australian term deposits: best 3-12 month rates with monthly or quarterly interest (government-guaranteed to A$250k per bank)",
 ]
 themes = [
+  "Worldwide systematic forex trading with published rules and independently verified live accounts",
   "options income (puts, covered calls, wheel, spreads)",
   "monthly-distribution ETFs and listed investment companies",
   "dividend and franking-credit income",
@@ -59,6 +60,9 @@ themes = [
 ]
 # Google News RSS searches (last 90 days) feeding discovery and fallback research.
 queries = [
+  "forex trading system audited live performance myfxbook",
+  "forex EA blown account drawdown",
+  "forex prop firm pass rate study",
   "cash secured put income strategy",
   "covered call ETF monthly income",
   "options wheel strategy monthly income",

@@ -129,6 +129,60 @@ class Base(unittest.TestCase):
                       lambda text: (self.sent.append(text), (True, 'sent'))[1])
 
 
+class TestForex(Base):
+    def test_unchanged_prompts(self):
+        import hashlib
+        hashes = []
+        for idea in [dict(title='German dividend ETF', summary='EUR/AUD risk'),
+                     dict(title='SVOL', category='trading system', summary='AUD/USD currency risk')]:
+            with mock.patch.object(research, 'date') as clock:
+                clock.today.return_value = date(2026, 12, 18)
+                parts = [research.step_prompt(self.config, idea, key, [], '', True)
+                         for key in research.STEP_KEYS]
+                parts.extend(research.summary_prompt(idea, []))
+            hashes.append(hashlib.sha256(json.dumps(parts).encode()).hexdigest())
+        self.assertEqual(hashes, [
+            'cae0a17034cde908dea59209248b6bcdcb9957812e3ed76b84301daf0606624e',
+            '1334952aeda4392721c45a7ea201120e86de7d6a553d1c1adf5e667056a7d508'])
+
+    def test_forex(self):
+        from income_agent import forex
+        for title in ['myfxbook-verified EUR/USD trend system', 'FTMO funded-account payouts',
+                      'Forex course', 'FX', 'EUR/USD trend', 'currency carry trade']:
+            self.assertTrue(forex.eligible(dict(summary=title)))
+        for title in ['currency', 'currency-hedged', 'AUD/USD risk', 'FX risk', 'Netflix']:
+            self.assertFalse(forex.eligible(dict(title=title)))
+        with self.db:
+            upsert_idea(self.db, dict(title='Forex course promotion'), origin='owner')
+        backend = FakeBackend(summary=dict(verdict='avoid'), figures_note='No evidence')
+        with mock.patch.object(backend, 'complete', wraps=backend.complete) as calls:
+            self.worker(backend).tick(max_tasks=10)
+        prompts = [p for p, web in backend.calls]
+        self.assertIn('Worldwide systematic forex', prompts[0])
+        self.assertIn('no forex candidate', prompts[0])
+        self.assertIn('forex EA blown account drawdown', prompts[0])
+        self.assertIn('forex EA blown account drawdown', self.config['discovery']['queries'])
+        for index, key in enumerate(research.STEP_KEYS, 1):
+            self.assertIn(forex.STAGES[key], prompts[index])
+        task = calls.call_args_list[7].args[0]
+        for phrase in ['Marketing-only evidence cannot justify pursue or pilot', 'withdrawal rule',
+                       'median month', 'worst month', 'share of losing months', 'longest losing streak',
+                       'Never invent', 'write "unknown"', 'worst cases', 'Cite sources by URL']:
+            self.assertIn(phrase, task)
+
+    def test_account(self):
+        raw = dict(price=None, income_per_unit_trailing_12m=None,
+                   income_per_unit_run_rate_annual=None, payments_per_year=None,
+                   track_record=dict(FIGURES['track_record'], name='FX account',
+                                     url='https://example.org/account', fees_included=True))
+        figures = research.parse_figures('```json\n' + json.dumps(raw) + '\n```')
+        inputs, _ = research.merge_figures({}, figures)
+        self.assertTrue(inputs['track_record']['fees_included'])
+        report = research.parse_summary('{"verdict":"watch"}', [], self.config['profile'],
+                                        dict(title='FX account'), figures)
+        self.assertNotIn('gross_yield_pct', report['metrics']['values'])
+
+
 class TestNotify(Base):
     def test_daily_digest_once_per_day_after_the_hour(self):
         from datetime import datetime

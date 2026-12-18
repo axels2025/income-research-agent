@@ -214,6 +214,12 @@ def discovery_prompt(config, digest_text, existing_titles, web):
         'structured products, rules-based trading systems, business-like income streams). Prefer ideas with '
         'current relevance and credible public evidence. Include conservative ideas, and '
         'include popular-but-risky ones only if you score them honestly.',
+        'Be open-minded: the themes and examples below are starting points, not limits. '
+        f'Reserve at least {max(1, n // 4)} of the {n} ideas for areas outside the listed themes '
+        'and outside categories already crowded on the list. Look beyond the obvious: other '
+        'countries\' markets and exchanges, regulator and exchange listings, filings, issuer and '
+        'fund pages, practitioner communities, niche asset classes and business-like income. '
+        'Novel ideas need the same evidence and honest scoring as familiar ones.',
     ]
     parts.append(forex.DISCOVERY)
     if web:

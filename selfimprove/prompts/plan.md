@@ -14,6 +14,9 @@ Context files (read them):
   propose the same thing again unless you say what is different this time
   (do not repeat rejected or rolled-back ideas unless you fix why they failed).
 
+- {cycle_dir}/discovery.md — how idea discovery has been doing: recent discovery runs, the
+  category/risk mix of the list, research verdicts of discovered ideas, their sources.
+
 - {cycle_dir}/requests.md — the owner's open improvement requests (may say there are none).
 
 Owner requests come first: unless the health check needs a repair, deliver the oldest open
@@ -23,7 +26,8 @@ request in the headline ("Owner request: ..."). If none can be done safely, say 
 Evaluation and choose your own improvement.
 
 Steps:
-1. Evaluate the run critically as a demanding investor would: depth, factual accuracy
+1. (In DISCOVERY mode evaluate discovery from discovery.md instead, as the mode says.)
+   Evaluate the run critically as a demanding investor would: depth, factual accuracy
    (spot-check key numbers on the web), missing analysis, weak sources, unrealistic
    figures, wasted calls, slowness, errors, dashboard usefulness.
 2. Research (web) how good analysts evaluate this kind of income strategy and which

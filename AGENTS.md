@@ -11,6 +11,10 @@ shows them on a local dashboard.
 - One idea in research at a time (`Worker.select_next`). Preserve task dedupe keys,
   leases, bounded retries and model-call counting (failures count). The daily cap
   `max_model_calls_per_day` is off (0) by the owner's decision; 0 means unlimited.
+- Discovery is open-minded (owner's decision): themes, seed ideas and queries are starting
+  points, not limits. Self-improvement cycles may and should regularly improve how ideas are
+  found and selected (prompts, sources, queries/feeds, themes, dedupe, ranking); about one
+  improvement cycle in three focuses on discovery (`loop.choose_focus`).
 - The agent reads public https sources and calls the model. It must not place trades,
   connect broker accounts or spend money. Reports are research, not advice; prompts
   must keep demanding evidence, realistic net figures and worst cases.

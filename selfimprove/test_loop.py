@@ -336,3 +336,91 @@ class TestHealth(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TestDiscoveryFocus(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        from income_agent.state import open_db
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = open_db(f'{self.tmp.name}/a.sqlite3')
+        self.db.row_factory = sqlite3.Row
+        loop.migrate_improvements(self.db)
+
+    def tearDown(self):
+        self.db.close()
+        self.tmp.cleanup()
+
+    def add_cycle(self, kind='improve', trigger='', base='0.1.0', status='kept'):
+        self.db.execute("""INSERT INTO improvements(status,kind,trigger,base_version,started_at,updated_at)
+                        VALUES(?,?,?,?,1,1)""", (status, kind, trigger, base))
+        self.db.commit()
+
+    def test_one_cycle_in_three_focuses_on_discovery(self):
+        self.assertEqual(loop.choose_focus(self.db), 'research')       # no history yet
+        self.add_cycle()
+        self.assertEqual(loop.choose_focus(self.db), 'research')
+        self.add_cycle()
+        self.add_cycle(kind='repair')                                   # repairs don't count
+        self.add_cycle(kind='repair', base='', status='needs_attention')  # nor escalation notes
+        self.assertEqual(loop.choose_focus(self.db), 'discovery')
+        self.add_cycle(trigger=loop.DISCOVERY_FOCUS, status='rejected')  # a failed attempt counts
+        self.assertEqual(loop.choose_focus(self.db), 'research')
+        self.add_cycle()
+        self.assertEqual(loop.choose_focus(self.db), 'research')
+        self.add_cycle()
+        self.assertEqual(loop.choose_focus(self.db), 'discovery')
+
+    def test_cycle_job_passes_focus_and_history_shows_it(self):
+        from income_agent.state import upsert_idea
+        idea = upsert_idea(self.db, {'title': 'Idea A', 'category': 'options'})
+        self.db.execute("UPDATE ideas SET status='complete',completed_at=1 WHERE id=?", (idea,))
+        self.add_cycle()
+        self.add_cycle()
+        saved = loop.SETTINGS['min_minutes_between_cycles']
+        loop.SETTINGS['min_minutes_between_cycles'] = 0
+        try:
+            sup = loop.Supervisor.__new__(loop.Supervisor)
+            job = sup.cycle_job(self.db)
+        finally:
+            loop.SETTINGS['min_minutes_between_cycles'] = saved
+        self.assertEqual(job[1:], (idea, None, 'improve', loop.DISCOVERY_FOCUS))
+        self.add_cycle(trigger=loop.DISCOVERY_FOCUS)
+        self.assertIn('focus: discovery', loop.history_markdown(self.db))
+
+    def test_discovery_mode_prompt_renders(self):
+        mode = loop.DISCOVERY_MODE.format(cycle_dir='/tmp/c')
+        self.assertIn('/tmp/c/discovery.md', mode)
+        self.assertIn('open-minded', mode)
+        for name in ('plan', 'critique'):
+            text = loop.render(name, cycle_id=1, version='0.1.0', cycle_dir='/tmp/c',
+                               next_version='0.2.0', mode=mode)
+            self.assertIn('discovery.md', text)
+        self.assertIn('discovery_after.md', loop.render('review', version='0.2.0', base_version='0.1.0',
+                                                        headline='h', cycle_dir='/tmp/c'))
+
+    def test_discovery_markdown_summarises_runs_and_ideas(self):
+        import json
+        from income_agent.state import upsert_idea
+        self.db.execute("""INSERT INTO tasks(kind,title,dedupe_key,payload,status,result,created_at,updated_at)
+            VALUES('discover','d','discover:1','{}','complete',?,?,?)""",
+            (json.dumps({'found': 4, 'added': 3, 'headlines': 30, 'web_search': True}), loop.time.time(),
+             loop.time.time()))
+        idea = upsert_idea(self.db, {'title': 'Covered call ETF', 'category': 'options', 'risk': 'medium',
+                                     'sources': [{'url': 'https://www.example.com/a'}]})
+        self.db.execute("UPDATE ideas SET status='complete',report=? WHERE id=?",
+                        (json.dumps({'verdict': 'avoid'}), idea))
+        self.db.commit()
+        md = loop.discovery_markdown(self.db)
+        self.assertIn('found 4, added 3', md)
+        self.assertIn('Covered call ETF | options | medium', md)
+        self.assertIn('example.com', md)
+        self.assertIn('avoid 1', md)
+        self.assertIn('No discovery run yet', loop.discovery_markdown(
+            self._empty_db()))
+
+    def _empty_db(self):
+        from income_agent.state import open_db
+        db = open_db(f'{self.tmp.name}/b.sqlite3')
+        db.row_factory = sqlite3.Row
+        return db

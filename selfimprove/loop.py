@@ -73,6 +73,25 @@ IMPROVE_MODE = """MODE: improvement. First read {cycle_dir}/health.md. If it lis
 (a failed cycle, failed/blocked/stuck research tasks, a stale worker, crashes), the
 improvement you choose MUST fix the most serious one's root cause; only when it reports
 no problems are you free to pick the most valuable research or analysis improvement."""
+DISCOVERY_FOCUS = 'focus:discovery'  # improvements.trigger of a discovery-focused improvement cycle
+DISCOVERY_EVERY = 3  # one improvement cycle in this many focuses on how ideas are found
+DISCOVERY_MODE = """MODE: improvement, focus DISCOVERY (how the agent finds ideas). First read
+{cycle_dir}/health.md. If it lists problems (a failed cycle, failed/blocked/stuck research
+tasks, a stale worker, crashes), the improvement you choose MUST fix the most serious one's
+root cause. Otherwise improve idea DISCOVERY, not the analysis of one idea: read
+{cycle_dir}/discovery.md (recent discovery runs, what they added, the category/risk mix,
+crowded and thin areas, research verdicts of discovered ideas, the sources ideas came from),
+config/agent.toml [discovery] and income_agent.research.discovery_prompt / Worker.discover.
+run.md is background only in this mode.
+Discovery must be open-minded: the themes, seed ideas and queries are starting points, not
+limits. Ask where good monthly/quarterly income ideas actually originate that the agent
+never looks (other countries and exchanges, regulator and exchange listings, filings, fund
+and issuer pages, practitioner communities, niche asset classes, business-like income),
+why most discovered ideas end as "avoid", what is repeated or missing, and how ideas are
+ranked before research. Choose the single most valuable change to HOW IDEAS ARE FOUND OR
+SELECTED (prompt, sources, queries/feeds, themes, dedupe, ranking, exploration of new
+areas), keeping the evidence and honest-scoring rules. Acceptance criteria must be
+observable in the next discovery run(s)."""
 REPAIR_MODE = """MODE: repair. The supervisor's health check found that something did not work:
 {trigger}. Read {cycle_dir}/health.md and the files it points to (earlier cycle folders
 under data/cycles/, data/worker.log, the run and history files). Find the root cause and
@@ -365,6 +384,82 @@ def owner_requests_markdown(path=None):
     return '# Owner requests (oldest first)\n\n' + '\n'.join(open_items) + '\n'
 
 
+def discovery_markdown(db, now=None, days=14):
+    """How discovery has been doing: the evidence for discovery-focused cycles."""
+    now = now or time.time()
+    out = ['# Discovery evidence', '',
+           'Discovery = the `discover` task (income_agent.runtime.Worker.discover, prompt in '
+           'income_agent.research.discovery_prompt, settings in config/agent.toml [discovery]).']
+    runs = db.execute("""SELECT id,status,result,error,updated_at FROM tasks WHERE kind='discover'
+        ORDER BY id DESC LIMIT 10""").fetchall()
+    out += ['', f'## Last {len(runs)} discovery runs (newest first)']
+    for r in runs:
+        try:
+            res = json.loads(r['result'] or '{}')
+        except ValueError:
+            res = {}
+        when = datetime.fromtimestamp(r['updated_at'] or 0).strftime('%Y-%m-%d %H:%M')
+        line = (f'- task {r["id"]} {when} {r["status"]}: found {res.get("found", "?")}, '
+                f'added {res.get("added", "?")}, headlines {res.get("headlines", "?")}, '
+                f'web search {res.get("web_search", "?")}')
+        if r['error']:
+            line += f'; error: {str(r["error"])[:200]}'
+        out.append(line)
+    if not runs:
+        out.append('No discovery run yet.')
+
+    ideas = db.execute('SELECT * FROM ideas ORDER BY id').fetchall()
+
+    def verdict(row):
+        try:
+            return (json.loads(row['report'] or '{}') or {}).get('verdict') or '-'
+        except (ValueError, AttributeError):
+            return '-'
+
+    def domains(row):
+        try:
+            urls = [s.get('url', '') if isinstance(s, dict) else str(s)
+                    for s in json.loads(row['sources'] or '[]')]
+        except ValueError:
+            urls = []
+        names = []
+        for u in urls:
+            host = re.sub(r'^https?://(www\.)?', '', u).split('/')[0]
+            if host and host not in names:
+                names.append(host)
+        return ', '.join(names[:4]) or '-'
+
+    def tally(key):
+        counts = {}
+        for row in ideas:
+            k = (row[key] or '-') if key != 'verdict' else verdict(row)
+            counts[k] = counts.get(k, 0) + 1
+        return ', '.join(f'{k} {v}' for k, v in sorted(counts.items(), key=lambda kv: -kv[1]))
+
+    out += ['', f'## The whole list ({len(ideas)} ideas)',
+            f'- Categories: {tally("category")}', f'- Risk: {tally("risk")}',
+            f'- Origin: {tally("origin")}', f'- Research verdicts: {tally("verdict")}']
+    recent = [r for r in ideas if (r['created_at'] or 0) >= now - days * 86400]
+    out += ['', f'## Ideas added in the last {days} days ({len(recent)})',
+            'title | category | risk | discovery score | status | research verdict | source domains']
+    for r in recent[-60:]:
+        out.append(f'- {r["title"]} | {r["category"] or "-"} | {r["risk"] or "-"} | {r["score"]} | '
+                   f'{r["status"]} | {verdict(r)} | {domains(r)}')
+    return '\n'.join(out) + '\n'
+
+
+def choose_focus(db):
+    """'discovery' for one improvement cycle in DISCOVERY_EVERY, else 'research'.
+
+    Counts only improvement cycles that ran (base_version set; repairs and escalation
+    notes do not count); a failed or rejected discovery cycle still counts as one."""
+    rows = db.execute("""SELECT trigger FROM improvements WHERE kind='improve'
+        AND COALESCE(base_version,'')!='' ORDER BY id DESC LIMIT ?""", (DISCOVERY_EVERY - 1,)).fetchall()
+    if len(rows) == DISCOVERY_EVERY - 1 and all(r['trigger'] != DISCOVERY_FOCUS for r in rows):
+        return 'discovery'
+    return 'research'
+
+
 def lessons_markdown(rows):
     """What did not work, so the planner does not try it again without addressing why."""
     bad = [r for r in rows if r['status'] in ('rolled_back', 'rejected')
@@ -414,7 +509,8 @@ def history_markdown(db):
     if lessons:
         out += ['', lessons]
     for r in rows:
-        out += ['', f'## Cycle {r["id"]} · v{r["version"] or "-"} · {r["status"]}',
+        focus = ' · focus: discovery' if r['trigger'] == DISCOVERY_FOCUS else ''
+        out += ['', f'## Cycle {r["id"]} · v{r["version"] or "-"} · {r["status"]}{focus}',
                 f'Headline: {r["headline"] or "-"}', f'Changes: {", ".join(json.loads(r["changes"]))}',
                 f'Expected effect: {r["expected_effect"]}', f'Error: {r["error"]}' if r['error'] else '',
                 f'Review decision: {r["decision"]}', (r['review'] or '')[-1500:]]
@@ -714,7 +810,10 @@ class Supervisor:
                 ORDER BY completed_at DESC LIMIT 1""").fetchone()
         except sqlite3.OperationalError:
             return None
-        return (self.run_cycle, idea['id']) if idea else None
+        if not idea:
+            return None
+        trigger = DISCOVERY_FOCUS if choose_focus(db) == 'discovery' else ''
+        return (self.run_cycle, idea['id'], None, 'improve', trigger)
 
     def review_job(self, db, pending):
         idea = db.execute("""SELECT id FROM ideas WHERE status='complete' AND started_version=?
@@ -724,7 +823,10 @@ class Supervisor:
         failed = db.execute("""SELECT title,error FROM tasks WHERE status IN ('failed','blocked')
             AND updated_at>=?""", (pending['deployed_at'] or 0,)).fetchall()
         timed_out = time.time() - (pending['deployed_at'] or 0) > SETTINGS['review_timeout_hours'] * 3600
-        if idea or len(crashes) >= 3 or failed or timed_out:
+        discovered = pending['trigger'] == DISCOVERY_FOCUS and db.execute(
+            """SELECT 1 FROM tasks WHERE kind='discover' AND status='complete' AND updated_at>=?""",
+            (pending['deployed_at'] or 0,)).fetchone()
+        if idea or discovered or len(crashes) >= 3 or failed or timed_out:
             evidence = {'crashes': crashes, 'failed_tasks': [dict(f) for f in failed], 'timed_out': timed_out}
             return (self.run_review, pending['id'], idea['id'] if idea else None, evidence)
         return None
@@ -761,11 +863,13 @@ class Supervisor:
                                                   else 'No completed research run yet.')
                 (cycle_dir / 'history.md').write_text(history_markdown(db))
                 (cycle_dir / 'requests.md').write_text(owner_requests_markdown())
+                (cycle_dir / 'discovery.md').write_text(discovery_markdown(db))
             if not (cycle_dir / 'health.md').exists():
                 if health is None:
                     health = health_report(db, self.children.crashes)[1]
                 (cycle_dir / 'health.md').write_text(health)
             mode = (REPAIR_MODE.format(trigger=trigger, cycle_dir=cycle_dir) if kind == 'repair'
+                    else DISCOVERY_MODE.format(cycle_dir=cycle_dir) if trigger == DISCOVERY_FOCUS
                     else IMPROVE_MODE.format(cycle_dir=cycle_dir))
             values = dict(cycle_id=imp, version=version, cycle_dir=cycle_dir, next_version=target, mode=mode)
 
@@ -851,6 +955,9 @@ class Supervisor:
                    changes=json.dumps(meta['changes']), expected_effect=meta.get('expected_effect', ''),
                    commit_sha=sha, deployed_at=time.time())
             record_event(db, 'deploy', f'Agent v{target} deployed: {meta["headline"]}')
+            if trigger == DISCOVERY_FOCUS:  # evidence for the release review: one discovery run now
+                db.execute("INSERT OR REPLACE INTO controls(key,value) VALUES('discover_requested','true')")
+                db.commit()
             restarted = time.time()
             update(db, imp, step='smoke test')
             self.children.restart_all()
@@ -1120,6 +1227,10 @@ class Supervisor:
                 review_run += '\n\n## Failure evidence since deploy\n' + json.dumps(evidence, indent=2, default=str)
                 review_run += '\n\n' + quality_evidence(db, imp, cycle_dir)
                 (cycle_dir / 'review_run.md').write_text(review_run)
+                (cycle_dir / 'discovery_after.md').write_text(
+                    ('This cycle focused on DISCOVERY: judge the discovery runs after deploy.\n\n'
+                     if imp['trigger'] == DISCOVERY_FOCUS else 'This cycle focused on research.\n\n')
+                    + discovery_markdown(db))
                 base = db.execute("""SELECT id FROM ideas WHERE status='complete' AND completed_version!=?
                     ORDER BY completed_at DESC LIMIT 1""", (imp['version'],)).fetchone()
                 (cycle_dir / 'baseline_run.md').write_text(

@@ -3,7 +3,8 @@ researches monthly/quarterly income ideas with the Codex CLI and live web search
 shows them on a local dashboard. Repository: {root}. Read README.md and
 AGENTS.md first.
 
-The agent's purpose: find income ideas online, research ONE idea at a time in depth
+The agent's purpose: find income ideas online (an open-minded discovery process: the
+configured themes and examples are starting points, not limits), research ONE idea at a time in depth
 (mechanics, evidence, risks, practicalities/tax, playbook) and write an honest,
 evidence-based executive summary for a conservative private investor.
 
@@ -11,7 +12,10 @@ An improvement must make the AGENT better — the way it operates (reliability, 
 cost, robustness) or the depth/accuracy/usefulness of its research and analysis
 (e.g. computing concrete measures such as net yield after costs and tax, break-even
 moves, historical max drawdown, Sharpe/Sortino, probability of loss, sensitivity
-tables; better source quality; verification of numbers; better idea selection).
+tables; better source quality; verification of numbers) or how it FINDS ideas (discovery:
+where it looks, which sources and areas it explores, dedupe, how ideas are ranked
+before research). Discovery matters as much as analysis: a brilliant analysis of
+weak ideas is worth little.
 One focused, testable improvement per cycle beats several vague ones.
 
 Hard boundaries (enforced automatically; violating them discards the cycle):

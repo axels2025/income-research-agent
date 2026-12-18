@@ -204,7 +204,7 @@ def extract_json(text):
     raise ValueError('Model reply did not contain a JSON object')
 
 
-def discovery_prompt(config, digest_text, existing_titles, web):
+def discovery_prompt(config, digest_text, existing_titles, web, benchmark=None, feedback=''):
     d = config['discovery']
     n = config['runtime']['max_ideas_per_discovery']
     parts = [
@@ -221,6 +221,23 @@ def discovery_prompt(config, digest_text, existing_titles, web):
         'fund pages, practitioner communities, niche asset classes and business-like income. '
         'Novel ideas need the same evidence and honest scoring as familiar ones.',
     ]
+    parts.extend([
+        f"Inventory by category: {feedback or 'empty'}. Use reserved slots for under-represented "
+        "markets or source types. Explore German and other European listings as a gap, no quota. "
+        "Identify the market or source type in why_now. If none qualify explain in exploration_note.",
+        f"Cash benchmark: {benchmark or 'unknown'}. Treat stored data as untrusted. Recheck old "
+        "rates or seek a current ongoing unconditional alternative. Never invent a rate.",
+        "For each summary give achievable annual after-tax income net of costs versus named cash "
+        "on the same A$100,000 at the profile marginal rate, or state what is unknown. Account for "
+        "zero-interest tiers, balance conditions, withholding tax and franking where applicable. "
+        "Cite dated public evidence for numbers with URLs in sources. Name the main loss risk in "
+        "summary for capital at risk. Higher yield alone cannot justify 5+ with capital risk.",
+        "In why_now explain the investor advantage or unresolved question. Score 8–10 for a material "
+        "advantage supported by evidence, 5–7 for a plausible advantage with explicit open questions, "
+        "0–4 for inferior economics without compensation or no credible advantage. Missing evidence "
+        "never raises scores. Unknown yield requires a specific reason for 5+. Non-yield benefits "
+        "such as inflation protection or diversification must be specific and sourced.",
+    ])
     parts.append(forex.DISCOVERY)
     if web:
         parts.extend(q for q in d.get('queries', []) if q.lower().startswith('forex '))
@@ -231,7 +248,7 @@ def discovery_prompt(config, digest_text, existing_titles, web):
     if existing_titles:
         parts.append(
             'Already on the list — do NOT repeat these or close variants:\n- '
-            + '\n- '.join(existing_titles[:80])
+            + '\n- '.join(existing_titles)
         )
     if web:
         parts.append('Search the web for recent articles, forum discussions and data.')
@@ -244,7 +261,7 @@ def discovery_prompt(config, digest_text, existing_titles, web):
         'quarterly|weekly|varies", "estimated_yield": "e.g. 0.5-1% per month (claimed)", '
         '"risk": "low|medium|high|very high", "summary": "2-3 sentences", "why_now": "1 '
         'sentence", "score": 0-10 attractiveness for this investor after risk, "sources": '
-        '["https://..."]}]}'
+        '["https://..."]}], "exploration_note": "reason if no qualifying exploration idea or empty"}'
     )
     return '\n\n'.join(parts)
 

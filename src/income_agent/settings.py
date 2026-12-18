@@ -54,6 +54,9 @@ def load_settings(path):
             raise ValueError(f'profile.{name} must be a fraction between 0 and 0.6 (e.g. 0.32)')
 
     discovery = config.setdefault('discovery', {})
+    floor = discovery.setdefault('min_research_score', 5)
+    if type(floor) not in (int, float) or not 0 <= floor <= 10:
+        raise ValueError('discovery.min_research_score must be a number from 0 to 10')
     discovery.setdefault('queries', [])
     discovery.setdefault('feeds', [])
     discovery.setdefault('seed_ideas', [])

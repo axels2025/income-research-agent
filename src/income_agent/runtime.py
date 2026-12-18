@@ -4,6 +4,8 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import fcntl
 import json
+import math
+from urllib.parse import urlsplit
 from pathlib import Path
 import signal
 import time
@@ -55,6 +57,34 @@ def worker_lock(db_path):
 def next_utc_midnight():
     tomorrow = datetime.now(timezone.utc).date() + timedelta(days=1)
     return datetime(tomorrow.year, tomorrow.month, tomorrow.day, tzinfo=timezone.utc).timestamp()
+
+
+def discovery_context(db):
+    titles, counts, benchmark = [], {}, None
+    for row in db.execute("SELECT title, category FROM ideas ORDER BY id DESC"):
+        titles.append(row['title'])
+        counts.setdefault(row['category'], [0, 0])[0] += 1
+    for row in db.execute("""SELECT category, report, completed_at FROM ideas
+                             WHERE status='complete' ORDER BY completed_at DESC, id DESC"""):
+        try:
+            report = json.loads(row['report'])
+            if report.get('verdict') == 'avoid':
+                counts[row['category']][1] += 1
+            if benchmark or row['completed_at'] is None:
+                continue
+            cash = report['metrics_inputs']['cash_benchmark']
+            rate, url = cash['rate_pct'], cash['url']
+            if type(rate) not in (int, float) or not math.isfinite(rate):
+                continue
+            if not isinstance(url, str) or not url.startswith('https://') or not urlsplit(url).hostname:
+                continue
+            date = datetime.fromtimestamp(row['completed_at'], timezone.utc).date()
+            benchmark = f"{cash.get('name') or 'Unnamed cash'} {rate}% p.a. {url} (report completed {date} UTC)"
+        except (ValueError, TypeError, AttributeError, KeyError, OverflowError, OSError):
+            continue  # Older or malformed reports may have no usable benchmark.
+    feedback = ', '.join(f'{cat}: {total} found, {avoid} avoid'
+                         for cat, (total, avoid) in counts.items())
+    return titles, benchmark, feedback
 
 
 class Worker:
@@ -127,10 +157,17 @@ class Worker:
             return None
         row = db.execute(
             """SELECT * FROM ideas WHERE status IN ('queued','discovered')
-            ORDER BY status='queued' DESC, priority DESC, score DESC, id LIMIT 1"""
+            ORDER BY status='queued' DESC, CASE WHEN status='queued' THEN priority END DESC,
+                     score DESC, id LIMIT 1"""
         ).fetchone()
         if not row:
             return None
+        if row['status'] == 'discovered' and row['score'] < self.config['discovery']['min_research_score']:
+            bucket = str(int(self.clock() // (self.runtime['discovery_hours'] * 3600)))
+            if get_control(db, 'exploration_bucket') == bucket:
+                return None
+            set_control(db, 'exploration_bucket', bucket)
+            event(db, 'exploration', f"Exploratory pick in bucket {bucket}, score {row['score']}", row['id'])
         set_idea_status(db, row['id'], 'researching')
         db.execute('UPDATE ideas SET started_version=? WHERE id=?', (__version__, row['id']))
         event(db, 'selected', f'Selected for in-depth research: {row["title"]}', row['id'])
@@ -209,16 +246,19 @@ class Worker:
     def discover(self, task):
         d = self.config['discovery']
         items = self.headlines(d['queries'], d['feeds'])
-        existing = [r[0] for r in self.db.execute('SELECT title FROM ideas ORDER BY id DESC')]
+        existing, benchmark, feedback = discovery_context(self.db)
         web = self.web_enabled()
         if not items and not web:
             raise ModelError('No headlines could be collected and web search is unavailable')
         answer = self.ask(task, research.discovery_prompt(
-            self.config, sources.digest(items), existing, web), use_web=web,
+            self.config, sources.digest(items), existing, web, benchmark, feedback), use_web=web,
             timeout=self.runtime['discovery_timeout_seconds'])
         found = research.parse_discovery(answer.text)
+        note = research.extract_json(answer.text).get('exploration_note')
         added = []
         with self.db:
+            if isinstance(note, str) and note.strip():
+                event(self.db, 'discovery', 'Exploration note: ' + note[:500])
             for item in found[: self.runtime['max_ideas_per_discovery']]:
                 idea_id = upsert_idea(self.db, item)
                 if idea_id:

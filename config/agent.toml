@@ -32,6 +32,7 @@ feed_items_per_query = 6
 max_output_tokens = 8000
 
 [discovery]
+min_research_score = 5
 seed_ideas = [
   "Selling cash-secured (or very conservatively sized naked) puts on broad index ETFs for roughly 1-2% per month",
   "Bank-issued structured products with a fixed coupon of around 8-10% a year, e.g. Deutsche Bank (X-markets) reverse convertibles / express certificates, and bank AT1 capital notes",

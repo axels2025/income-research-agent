@@ -129,6 +129,56 @@ class Base(unittest.TestCase):
                       lambda text: (self.sent.append(text), (True, 'sent'))[1])
 
 
+class TestDiscoveryFloor(Base):
+    def test_selection_and_restart(self):
+        w = self.worker()
+        w.clock = lambda: 1
+        low, near, eligible = [upsert_idea(self.db, dict(title=str(i), score=i))
+                               for i in (1, 4.9, 5)]
+        owner = upsert_idea(self.db, dict(title='Owner', score=0), origin='owner')
+        self.config['discovery']['baseline_ideas'] = ['Baseline']
+        w.ensure_baselines()
+        self.db.execute("UPDATE ideas SET score=0 WHERE origin='baseline'")
+        baseline = self.db.execute("SELECT id FROM ideas WHERE origin='baseline'").fetchone()[0]
+        for expected in (baseline, owner, eligible, near):
+            self.assertEqual(w.select_next(), expected)
+            self.assertIsNone(w.select_next())
+            set_idea_status(self.db, expected, 'complete')
+        self.db.commit()
+        self.db.close()
+        self.db = open_db(self.dir / 'agent.sqlite3')
+        w = self.worker()
+        w.clock = lambda: 300
+        self.assertIsNone(w.select_next())
+        self.assertEqual(get_idea(self.db, low)['status'], 'discovered')
+        self.assertEqual(self.db.execute("SELECT idea_id FROM events WHERE kind='exploration'").fetchall()[0][0], near)
+        w.clock = lambda: self.config['runtime']['discovery_hours'] * 3600
+        self.assertEqual(w.select_next(), low)
+
+    def test_context(self):
+        from income_agent.runtime import discovery_context
+
+        def prompt():
+            titles, cash, feedback = discovery_context(self.db)
+            return research.discovery_prompt(self.config, '', titles, True, cash, feedback)
+
+        self.assertIn('Cash benchmark: unknown', prompt())
+        for i in range(85):
+            upsert_idea(self.db, dict(title=f'Instrument {i}', category='credit'))
+        self.db.execute("UPDATE ideas SET status='complete', completed_at=id, report='bad'")
+        self.assertIn('Cash benchmark: unknown', prompt())
+        for i, rate in enumerate([3.25, True, 'bad'], 1):
+            report = dict(verdict='avoid', metrics_inputs=dict(cash_benchmark=dict(
+                name='Saver', rate_pct=rate, url='https://bank.example/rates')))
+            self.db.execute('UPDATE ideas SET report=? WHERE id=?', (json.dumps(report), i))
+        result = prompt()
+        self.assertIn('Saver 3.25% p.a. https://bank.example/rates (report completed 1970-01-01', result)
+        self.assertIn('Instrument 0', result)
+        self.assertIn('credit: 85 found, 3 avoid', result)
+        for phrase in ('8–10', '5–7', '0–4', 'same A$100,000', 'diversification', 'European listings'):
+            self.assertIn(phrase, result)
+
+
 class TestForex(Base):
     def test_unchanged_prompts(self):
         import hashlib

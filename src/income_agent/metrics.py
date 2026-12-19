@@ -276,8 +276,9 @@ def _compute(inputs, profile, report, idea, warnings):
         if gross > 25:
             warnings.append(f'Gross yield {gross:.1f} % is above 25 % — income per unit in cents '
                             'instead of dollars?')
+    unknown_cost = cost is None and not avoided
     if cost is None:
-        warnings.append('round_trip_cost_pct unknown; costs assumed to be 0.')
+        warnings.append('round_trip_cost_pct unknown; figures before unknown trading costs.')
         cost = 0.0
     cost_drag = cost / holding
     v['cost_drag_pct'] = cost_drag
@@ -377,25 +378,48 @@ def _compute(inputs, profile, report, idea, warnings):
                        'Tax-rate sensitivity (after tax; franking refunded in full)',
                        'columns': columns, 'rows': rows})
 
+        if avoided:
+            scenarios = [dict({'name': 'Scenario', 'capital_change_pct': 0}, **s) for s in scenarios]
+        scenarios = [s for s in scenarios if isinstance(s.get('name'), str)
+                     and s['name'].strip() and num(s.get('capital_change_pct')) is not None]
+        if (bench_rate is not None and not avoided
+                and not any(s.get('basis', 'price') in ('price', 'total_return') for s in scenarios)):
+            warnings.append('No documented stress scenario supplied; loss comparison with cash not computed.')
         if scenarios:
             rows = []
             cash_after = capital * v.get('benchmark_after_tax_pct', 0) / 100
             for s in scenarios:
-                c = num(s.get('capital_change_pct')) or 0.0
-                i = num(s.get('income_change_pct')) or 0.0
+                c = num(s['capital_change_pct'])
+                basis = s.get('basis', 'price')
+                name = s['name'][:120]
+                if basis != 'price':
+                    total = basis == 'total_return'
+                    result = capital * (c - cost_drag) / 100
+                    row = [name + (' (total return)' if total else ' (unknown basis)'),
+                           _pct(c, 1), 'no income added',
+                           _money(result, cur) if total else 'unknown', 'unknown']
+                    if bench_rate is not None:
+                        row.append(_money(result - capital * bench_rate / 100, cur)
+                                   + ' before tax' if total else 'unknown')
+                    rows.append(row)
+                    continue
+                change = num(s.get('income_change_pct'))
+                i = change if change is not None else 0.0
                 income_factor = max(0.0, 1 + i / 100)
                 before = capital * (c + gross * income_factor - cost_drag) / 100
                 after = capital * (c + v['after_tax_yield_before_costs_pct'] * income_factor - cost_drag) / 100
-                row = [str(s.get('name') or 'Scenario')[:80], _pct(c, 1), _pct(i, 1),
+                label = 'price' if 'basis' in s else 'price assumed'
+                row = [f'{name} ({label})', _pct(c, 1),
+                       _pct(i, 1) if change is not None else 'income assumed unchanged',
                        _money(before, cur), _money(after, cur)]
                 if bench_rate is not None:
                     row.append(_money(after - cash_after, cur))
                 rows.append(row)
-            columns = ['Scenario (1 year)', 'Capital change %', 'Income change %',
+            columns = ['Historical shock replayed once over one year', 'Shock %', 'Income change %',
                        f'Total return before tax on {_money(capital, cur)}',
                        f'Total return after tax at {m * 100:.0f}%']
             if bench_rate is not None:
-                columns.append('After-tax gap to cash')
+                columns.append('After-tax gap to cash unless marked before tax')
                 if avoided:
                     columns[-1] += ' (cash rate held constant)'
             tables.append({'title': 'Stress scenarios (capital losses not tax-deductible)',
@@ -628,6 +652,22 @@ def _compute(inputs, profile, report, idea, warnings):
                 if holding * 365 < 45 and not franking_on:
                     warnings.append('Under 45 days, franking credits may be denied entirely.')
 
+    if unknown_cost:
+        qualifier = 'before unknown trading costs'
+        for row in rows:
+            if row['label'] in ('Cost drag per year', 'Months of income to repay trading costs'):
+                row['value'] = 'unknown'
+            elif row['label'].startswith(('Net yield', 'Yield after tax and costs', 'Excess over cash',
+                                          'Price fall', 'Break-even', 'Approximate rate rise')):
+                row['label'] = row['label'].replace(' after costs', '').replace(' and costs', '')
+                row['basis'] = row['basis'].replace(', after costs', '').replace(
+                    '0 pp annualised trading cost deducted', 'cost unknown') + ', ' + qualifier
+        for table in tables:
+            table['title'] += ' — ' + qualifier
+            if 'Cost drag' in table['columns']:
+                index = table['columns'].index('Cost drag')
+                for cells in table['rows']:
+                    cells[index] = 'unknown'
     return {'values': {k: _round(x) for k, x in v.items()}, 'rows': rows, 'tables': tables,
             'assumptions': assumptions, 'warnings': warnings, 'inputs': inputs}
 

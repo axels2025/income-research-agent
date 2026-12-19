@@ -32,6 +32,25 @@ class TestFrankingThreshold(unittest.TestCase):
         return next((t['rows'] for t in result['tables']
                      if t['title'].startswith('Usable franking')), [])
 
+    def test_documented_shocks(self):
+        def run(items):
+            return metrics.compute(dict(payoff_type='short_option', gross_cash_yield_pct=11.58,
+                                        cash_benchmark=BENCH, stress_scenarios=items), PROFILE)
+
+        shock = dict(name='March 2020 proxy', capital_change_pct=-26.8, income_change_pct=None)
+        result = run([dict(shock, basis=b) for b in ('price', 'total_return', 'unknown')])
+        price, total, unclear = result['tables'][1]['rows']
+        self.assertEqual(price[-1], '−A$22,666')
+        self.assertIn('income assumed unchanged', price)
+        self.assertEqual(total[3:], ['−A$26,800', 'unknown', '−A$32,300 before tax'])
+        self.assertEqual(unclear[-1], 'unknown')
+        self.assertNotIn('breakeven_fall_vs_cash_pct', result['values'])
+        self.assertIn('before unknown trading costs', result['tables'][1]['title'])
+        self.assertEqual(next(r['value'] for r in result['rows']
+                              if r['label'] == 'Cost drag per year'), 'unknown')
+        for items in ([], [None, {}, dict(shock, capital_change_pct='bad')]):
+            self.assertIn('No documented stress', str(run(items)['warnings']))
+
     def test_divi_round_trip(self):
         result = metrics.compute(self.divi, PROFILE)
         regular, trailing = self.rows(result)
@@ -114,7 +133,9 @@ class TestIncomeBases(unittest.TestCase):
 
     def test_equal_and_missing_cash(self):
         equal = metrics.compute(self.inputs(.5, .5), PROFILE)
-        self.assertEqual(equal['warnings'], ['franking threshold skipped: company tax rate unknown or invalid.'])
+        self.assertEqual(equal['warnings'], [
+            'No documented stress scenario supplied; loss comparison with cash not computed.',
+            'franking threshold skipped: company tax rate unknown or invalid.'])
         self.assertEqual(len(equal['tables'][-1]['rows']), 2)
         result = metrics.compute(dict(self.inputs(.5, .9), cash_benchmark=None), PROFILE)
         self.assertEqual(len(result['tables'][-1]['columns']), 4)

@@ -52,7 +52,7 @@ SUMMARY = {
 SUMMARY_WITH_METRICS = dict(SUMMARY, metrics_inputs={
     'gross_cash_yield_pct': 14.4, 'round_trip_cost_pct': 0.2, 'payoff_type': 'short_option',
     'cash_benchmark': {'name': 'Ongoing savings', 'rate_pct': 5.5, 'url': 'https://bank.example/rates'},
-    'stress_scenarios': [{'name': '2008', 'capital_change_pct': -35, 'income_change_pct': 0}]})
+    'stress_scenarios': [{'name': '2008 proxy', 'basis': 'price', 'capital_change_pct': -35, 'income_change_pct': 0}]})
 
 
 # Shaped like the UYLD run (idea 7): the summary dropped T12M income and the benchmark.
@@ -192,8 +192,8 @@ class TestForex(Base):
                 parts.extend(research.summary_prompt(idea, []))
             hashes.append(hashlib.sha256(json.dumps(parts).encode()).hexdigest())
         self.assertEqual(hashes, [
-            '7a55f2a7fa6b91eec1663929d6b2e2a404d75be64ae601a598a178727fa37220',
-            '5402bba7dd3d53b5e4940e25eb50e4bb779dc8799edc9152007d498a308feaa6'])
+            '809f4c374a0ee6c295b0a36496a59711c45f33c4f07c24ef391a9d5b8553c3f7',
+            '991020972547bb9afbbc431b1d274962841324ccbf09a8863c341ee86b42557d'])
 
     def test_forex_isolation(self):
         from income_agent import forex
@@ -465,6 +465,8 @@ class TestPipeline(Base):
                 # category "options": linear break-evens are skipped.
                 self.assertNotIn('breakeven_fall_vs_zero_pct', report['metrics']['values'])
                 md = Path(get_idea(self.db, row[0])['report_path']).read_text()
+                self.assertIn('2008 proxy (price)', md)
+                self.assertIn('2008 proxy (price)', json.dumps(report['metrics']['tables']))
                 self.assertIn('Key numbers (computed)', md)
 
     def test_tax_rate_settings_validated(self):

@@ -835,7 +835,7 @@ SUMMARY_SCHEMA = """{
   "payoff_type": "linear|short_option",
   "input_sources": {"field name": "https://... primary source of a figure above, only when the notes cite one for it"},
   "cash_benchmark": {"name": "", "rate_pct": "number, % per year", "url": "https://...", "conditions": "must be an ongoing, unconditional rate"},
-  "stress_scenarios": [{"name": "", "capital_change_pct": "number, e.g. -20", "income_change_pct": "number, e.g. -30"}],
+  "stress_scenarios": [{"name": "period and fund/predecessor/proxy", "basis": "price|total_return|unknown", "capital_change_pct": "number, e.g. -20", "income_change_pct": "number or null"}],
   "track_record": {"name": "proxy index/ETF/fund closest to the idea", "url": "https://...",
    "kind": "live|backtest|mixed", "currency": "e.g. USD", "start": "YYYY-MM", "end": "YYYY-MM",
    "annualised_total_return_pct": "number, after fund fees, before investor tax, or null",
@@ -919,6 +919,13 @@ def summary_prompt(idea, notes, figures=None):
                  'The expiry table is calculated separately. Never use illustrative scenarios '
                  'for expected_range, annualised income, yield, cash comparisons or metrics_inputs. '
                  'Without independent evidence write "unknown" for dependable income.')
+    task += (
+        ' For stress_scenarios, copy two to four sourced historical losses from the notes '
+        '(one if only one exists, [] if none). Never invent scenarios. Include period and '
+        'fund, predecessor or proxy identity in each name. Use price for price-only moves, '
+        'total_return for losses including income or premiums, unknown if unclear. '
+        'Use null for undocumented income changes. Sourced drawdowns are allowed even for '
+        'options. Keep illustrative expiry scenarios out of metrics_inputs.')
     def body(n):
         text = expiry.prose(idea, n)
         if n['step'] == 'figures' and key_figures:

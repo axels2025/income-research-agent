@@ -64,7 +64,7 @@ STEPS = [
         'broker/account type and approvals (e.g. options levels, margin), available products '
         'locally, fees and spreads, tax treatment of the income in {jurisdiction}, reporting '
         'burden, time commitment per month, and regulatory warnings. State the round-trip '
-        'cost (brokerage + spreads to buy and sell once, or one year of option trading) as a '
+        'cost (brokerage, spreads, purchase taxes, levies and FX conversion to buy and sell once, or one year of option trading) as a '
         '% of a stated capital amount.',
     ),
     (
@@ -130,7 +130,12 @@ STEPS = [
         'securities including US municipal bonds.\n'
         '- gross_cash_yield_pct: only when the idea has no unit price (e.g. a fund or deposit '
         'quoted as a yield); else null.\n'
-        '- round_trip_cost_pct: brokerage + spreads to buy and sell once on the stated capital.\n'
+        '- round_trip_cost_pct: complete sourced brokerage + spreads, purchase taxes, levies and FX conversion '
+        'to buy and sell once on stated capital. Leave null if incomplete. For listed securities return '
+        'each documented_costs item even then. Verify applicability to this security, route and capital. '
+        'Use kind purchase_tax, brokerage, levy, fx_conversion or quoted_spread and side buy or sell '
+        '(full quoted spread once on buy). Use pct of capital OR fixed amount and ISO currency. '
+        'Exclude embedded fees and scenarios, never estimate. Explain each missing kind in notes.\n'
         '- cash_benchmark: the best CURRENT ongoing, unconditional (no intro or bonus) cash '
         'rate available to an investor in {jurisdiction}, from the bank\'s own rate page, with '
         'its date. Never use an "illustrative" or "assumed" rate.\n'
@@ -149,6 +154,7 @@ STEPS = [
         '"income_per_unit_run_rate_annual": {...same keys...}, '
         '"payments_per_year": {...}, "gross_cash_yield_pct": {...}, '
         '"round_trip_cost_pct": {...}, "policy_rate_pct": {...}, '
+        '"documented_costs": [{"kind":"...", "side":"buy", "pct":null, "source":"https://...", "as_of":"YYYY-MM-DD"}], '
         '"cash_benchmark": {"name": "", "rate_pct": null, "url": "https://...", '
         '"as_of": "YYYY-MM-DD", "conditions": "ongoing, unconditional"}, '
         '"track_record": {"name": "", "url": "https://...", "as_of": "YYYY-MM-DD", '
@@ -598,6 +604,9 @@ def _parse_figures(text):
              f'sums {t12["count"]:g} declarations but payments_per_year is {payments:g} '
              '(double-counted or missing payout?)')
     out = {'fields': fields}
+    items = metrics.valid_costs(data.get('documented_costs'), warnings)
+    if items:
+        out['documented_costs'] = items
     if data.get(TREATMENT) is not None:
         treatment = _treatment(data[TREATMENT])
         if treatment:
@@ -678,6 +687,15 @@ def merge_figures(inputs, figures):
     warnings = [str(w) for w in (figures.get('warnings') or []) + (figures.get('discrepancies') or [])]
     own = inputs.get('input_sources') if isinstance(inputs.get('input_sources'), dict) else {}
     prov = {}
+    inputs.pop('documented_costs', None)
+    items = metrics.valid_costs(figures.get('documented_costs'), warnings)
+    if items:
+        inputs['documented_costs'] = items
+        for item in items:
+            key = item['kind'] + '_' + item['side']
+            value = (f"{item['pct']}%" if 'pct' in item else
+                     f"{item['amount']} {item['currency']}")
+            prov[key] = dict(item, value=value)
     if figures.get('secondary_income_attempted'):
         inputs.update({TRAILING: None, RUN_RATE: None, 'gross_cash_yield_pct': None})
     if figures.get('price_rejected'):
@@ -804,6 +822,8 @@ def figures_for_prompt(figures, limit=FIGURES_PROMPT_LIMIT):
             'track_record': figures.get('track_record'),
             'discrepancies': list(figures.get('discrepancies') or [])}
     dump = lambda: json.dumps(view, separators=(',', ':'), ensure_ascii=False)
+    if figures.get('documented_costs'):
+        view['documented_costs'] = list(figures['documented_costs'])
     for item in view['fields'].values():
         item['note'] = item.get('note', '')[:240]
     text = dump()
@@ -814,7 +834,16 @@ def figures_for_prompt(figures, limit=FIGURES_PROMPT_LIMIT):
         for item in view['fields'].values():
             item.pop('note', None)
         text = dump()
-    return text
+    while len(text) > limit and view.get('documented_costs'):
+        view['documented_costs'].pop()
+        text = dump()
+    if len(text) > limit:
+        view.pop('documented_costs', None)
+        text = dump()
+    while len(text) > limit and view['fields']:
+        view['fields'].popitem()
+        text = dump()
+    return text if len(text) <= limit else '{}'
 
 
 SUMMARY_SCHEMA = """{
@@ -842,7 +871,7 @@ SUMMARY_SCHEMA = """{
   "income_per_unit_run_rate_annual": "number, dollars per unit per year at the current payout rate or null",
   "payments_per_year": "number, e.g. 12 or 4",
   "gross_cash_yield_pct": "number, % per YEAR before tax, only when there is no unit price (e.g. 8 for a credit fund, 14.4 for 1.2% per month of option premium), else null",
-  "round_trip_cost_pct": "number, % of capital to buy and sell once (brokerage + spreads)",
+  "round_trip_cost_pct": "number, % of capital to buy and sell once (complete sourced brokerage + spreads, purchase taxes, levies and FX conversion, null if incomplete)",
   "holding_years": "number, assumed holding period, default 1",
   "franking_company_tax_rate_pct": "number, e.g. 30, or 0 if unfranked",
   "franked_share_pct": "number, 0-100",
@@ -873,6 +902,8 @@ def summary_prompt(idea, notes, figures=None):
     task = (
         'Task: produce the executive summary of a completed research file on one income idea. '
         'Be decisive and honest. Use only figures found in the research notes.\n'
+        'Keep recurring income separate from first-year benefit if sold. Leave item summation to code '
+        'and never deduct documented_costs again or infer a complete total from partial costs.\n'
         'Use the computed franking threshold in the final report table when available and '
         'reconcile or retract earlier franking break-even claims against final costs, holding '
         'period and cash benchmark, distinguishing estimates from verified tax components.\n'
@@ -1032,6 +1063,7 @@ def parse_summary(text, fallback_sources, profile=None, idea=None, figures=None)
     inputs = data.get('metrics_inputs')
     if isinstance(inputs, dict):
         inputs.pop('_provenance', None)
+        inputs.pop('documented_costs', None)
         inputs.pop('effective_duration_years', None)
         if not figures:
             inputs.pop('quote_units_per_profile_currency', None)
@@ -1055,6 +1087,13 @@ def parse_summary(text, fallback_sources, profile=None, idea=None, figures=None)
     elif not isinstance(inputs, dict):
         data['metrics_inputs'] = {}
     data['metrics'] = metrics.compute(inputs, profile, data, idea, extra)
+    values = data['metrics']['values']
+    if 'first_year_edge' in values:
+        currency = (profile or {}).get('currency', '')
+        data['verdict_reason'] += (
+            f" First-year income edge over cash if sold at year end is at most "
+            f"{currency} {values['first_year_edge']:,.0f} after documented charges paid "
+            "on top of capital, before remaining unknown costs and capital movements.")
     return data
 
 

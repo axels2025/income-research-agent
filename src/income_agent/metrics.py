@@ -148,6 +148,80 @@ def _round(x, digits=4):
     return None if x is None else round(x, digits)
 
 
+COST_KINDS = ('purchase_tax', 'brokerage', 'levy', 'fx_conversion', 'quoted_spread')
+
+
+def valid_costs(raw, warnings):
+    items = {}
+    for item in raw if isinstance(raw, list) else []:
+        try:
+            kind, side = item['kind'], item['side']
+            source, day = item['source'], item['as_of']
+            key = 'pct' if 'pct' in item else 'amount'
+            value = item[key]
+            if (kind not in COST_KINDS or side not in ('buy', 'sell')
+                    or (kind == 'quoted_spread' and side != 'buy')
+                    or not re.fullmatch(r'https://\S{1,492}', source)
+                    or not urlsplit(source).hostname or date.fromisoformat(day).isoformat() != day
+                    or type(value) not in (int, float) or num(value) is None or value < 0
+                    or (key == 'pct' and ('amount' in item or value > 100))
+                    or (key == 'amount' and not _currency(item.get('currency')))):
+                raise ValueError
+        except (KeyError, TypeError, ValueError, OverflowError):
+            warnings.append('Invalid documented cost or evidence omitted.')
+            continue
+        pair = kind, side
+        if pair in items:
+            warnings.append(f'Duplicate {kind} {side} costs excluded.')
+            items[pair] = None
+            continue
+        items[pair] = dict(kind=kind, side=side, source=source, as_of=day)
+        items[pair][key] = value
+        if key == 'amount':
+            items[pair]['currency'] = item['currency']
+    return [item for item in items.values() if item]
+
+
+def _first_year(items, v, tables, warnings, capital, home, quote, fx, cur, total):
+    recurring = v['after_tax_yield_before_costs_pct'] - v['benchmark_after_tax_pct']
+    rows = [['Recurring edge before trading costs', _money(capital * recurring / 100, cur),
+             f'{recurring:.2f}%']]
+    floor = 0
+    counted = set()
+    for item in items:
+        label = item['kind'].replace('_', ' ') + ' ' + item['side']
+        if 'pct' in item:
+            amount = capital * item['pct'] / 100
+        else:
+            unit = item['currency']
+            rate = 1 if unit == home else (
+                _fx_rate(fx, quote, home) if home and unit == quote else None)
+            if not rate:
+                rows.append([label, f"{item['amount']} {unit}", 'unconverted'])
+                continue
+            amount = item['amount'] / rate
+        floor += amount
+        counted.add(item['kind'])
+        rows.append([label, _money(amount, cur), ''])
+    if total is not None:
+        if floor > capital * total / 100 + 1e-8:
+            warnings.append('Documented costs exceed round_trip_cost_pct. Only the total was used.')
+        return
+    if counted:
+        edge = recurring - floor / capital * 100
+        cash = capital * edge / 100
+        v.update(documented_cost_floor=floor, first_year_edge=cash,
+                 first_year_breakeven_fall_pct=edge)
+        move = f'{abs(edge):.2f}% ' + ('rise needed' if edge < 0 else 'fall')
+        rows.append(['First-year edge at most', _money(cash, cur), move])
+    missing = [k.replace('_', ' ') for k in COST_KINDS if k not in counted]
+    rows.append(['Costs still unknown', ', '.join(missing + ['any uncovered charges']), ''])
+    tables.append({'title': 'First year if sold at year end — costs paid on top of capital, '
+                            'before remaining unknown costs',
+                   'columns': ['Comparison with cash', 'Amount', 'Break-even price move'],
+                   'rows': rows})
+
+
 def compute(inputs, profile=None, report=None, idea=None, extra_warnings=None):
     """Return {"values", "rows", "tables", "assumptions", "warnings", "inputs"}.
 
@@ -668,6 +742,11 @@ def _compute(inputs, profile, report, idea, warnings):
                 index = table['columns'].index('Cost drag')
                 for cells in table['rows']:
                     cells[index] = 'unknown'
+    if not short_option and not avoided and edge is not None:
+        items = valid_costs(inputs.get('documented_costs'), warnings)
+        if items:
+            _first_year(items, v, tables, warnings, capital, home, quote, fx, cur,
+                        None if unknown_cost else cost)
     return {'values': {k: _round(x) for k, x in v.items()}, 'rows': rows, 'tables': tables,
             'assumptions': assumptions, 'warnings': warnings, 'inputs': inputs}
 

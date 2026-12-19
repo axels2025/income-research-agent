@@ -402,6 +402,8 @@ def discovery_markdown(db, now=None, days=14):
         line = (f'- task {r["id"]} {when} {r["status"]}: found {res.get("found", "?")}, '
                 f'added {res.get("added", "?")}, headlines {res.get("headlines", "?")}, '
                 f'web search {res.get("web_search", "?")}')
+        if res.get('venue'):
+            line += f' · venue {res["venue"]}'
         if r['error']:
             line += f'; error: {str(r["error"])[:200]}'
         out.append(line)

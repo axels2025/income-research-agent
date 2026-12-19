@@ -212,7 +212,7 @@ def extract_json(text):
     raise ValueError('Model reply did not contain a JSON object')
 
 
-def discovery_prompt(config, digest_text, existing_titles, web, benchmark=None, feedback=''):
+def discovery_prompt(config, digest_text, existing_titles, web, benchmark=None, feedback='', venue=None):
     d = config['discovery']
     n = config['runtime']['max_ideas_per_discovery']
     parts = [
@@ -228,7 +228,21 @@ def discovery_prompt(config, digest_text, existing_titles, web, benchmark=None, 
         'countries\' markets and exchanges, regulator and exchange listings, filings, issuer and '
         'fund pages, practitioner communities, niche asset classes and business-like income. '
         'Novel ideas need the same evidence and honest scoring as familiar ones.',
+        'Score annual after-tax dollars per A$100,000 and scalability. Score small capped perks below 5. '
+        'Disclose and penalise unconfirmed prerequisites such as having a mortgage. Score unsupported '
+        'claims zero. Positive exploratory scores need credible evidence despite genuine uncertainty. '
+        'Never inflate scores to qualify for research.',
     ]
+    if venue:
+        parts.append(
+            f"Search assignment — {venue['name']}. {venue['instruction']} "
+            "Use only available evidence. Aim for about half the ideas here, leaving the rest open. "
+            "These targets can overlap with reserved slots. Return fewer ideas before filling any quota. "
+            "Compare several candidates on after-tax income versus cash, costs, liquidity and main loss risk. "
+            "Return only the strongest with official or issuer URLs. Identify the venue and explain in "
+            "why_now how each beat alternatives. If none qualify, exploration_note must name the venue, "
+            "what you checked and why it failed, including any evidence access limits."
+        )
     parts.extend([
         f"Inventory by category: {feedback or 'empty'}. Use reserved slots for under-represented "
         "markets or source types. Explore German and other European listings as a gap, no quota. "

@@ -32,6 +32,16 @@ feed_items_per_query = 6
 max_output_tokens = 8000
 
 [discovery]
+venues = [
+  { name = "ASX investment products", instruction = "Find the monthly investment products report on asx.com.au and screen discounted listed companies and trusts." },
+  { name = "European exchanges", instruction = "Start in Germany with listed bonds, distributing UCITS funds and income certificates. Check issuer terms." },
+  { name = "UK investment trusts", instruction = "Search the AIC directory for monthly or quarterly payers and verify dividend coverage in trust reports." },
+  { name = "Australian bonds", instruction = "Compare exchange-traded government and corporate bonds using exchange and issuer disclosures." },
+  { name = "Singapore and Canada", instruction = "Screen SGX and TSX income listings against issuer distribution announcements." },
+  { name = "New filings", instruction = "Search regulator registers and issuer prospectuses for newly launched income products." },
+  { name = "Practitioner communities", instruction = "Find recurring income strategies in practitioner discussions and verify claims against primary records." },
+  { name = "Contract income", instruction = "Compare small business rental or licensing contracts using published terms and operating costs." },
+]
 min_research_score = 5
 seed_ideas = [
   "Selling cash-secured (or very conservatively sized naked) puts on broad index ETFs for roughly 1-2% per month",

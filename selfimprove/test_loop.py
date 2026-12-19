@@ -404,7 +404,7 @@ class TestDiscoveryFocus(unittest.TestCase):
         from income_agent.state import upsert_idea
         self.db.execute("""INSERT INTO tasks(kind,title,dedupe_key,payload,status,result,created_at,updated_at)
             VALUES('discover','d','discover:1','{}','complete',?,?,?)""",
-            (json.dumps({'found': 4, 'added': 3, 'headlines': 30, 'web_search': True}), loop.time.time(),
+            (json.dumps({'found': 4, 'added': 3, 'headlines': 30, 'web_search': True, 'venue': 'ASX'}), loop.time.time(),
              loop.time.time()))
         idea = upsert_idea(self.db, {'title': 'Covered call ETF', 'category': 'options', 'risk': 'medium',
                                      'sources': [{'url': 'https://www.example.com/a'}]})
@@ -412,6 +412,7 @@ class TestDiscoveryFocus(unittest.TestCase):
                         (json.dumps({'verdict': 'avoid'}), idea))
         self.db.commit()
         md = loop.discovery_markdown(self.db)
+        self.assertIn('venue ASX', md)
         self.assertIn('found 4, added 3', md)
         self.assertIn('Covered call ETF | options | medium', md)
         self.assertIn('example.com', md)

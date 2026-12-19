@@ -54,6 +54,14 @@ def load_settings(path):
             raise ValueError(f'profile.{name} must be a fraction between 0 and 0.6 (e.g. 0.32)')
 
     discovery = config.setdefault('discovery', {})
+    venues = discovery.setdefault('venues', [])
+    if not isinstance(venues, list) or any(
+        not isinstance(v, dict) or any(
+            not isinstance(v.get(key), str) or not v[key].strip()
+            for key in ('name', 'instruction')
+        ) for v in venues
+    ):
+        raise ValueError('discovery.venues requires a list of named venues with search instructions')
     floor = discovery.setdefault('min_research_score', 5)
     if type(floor) not in (int, float) or not 0 <= floor <= 10:
         raise ValueError('discovery.min_research_score must be a number from 0 to 10')

@@ -156,7 +156,7 @@ class Worker:
         if db.execute("SELECT 1 FROM ideas WHERE status='researching'").fetchone():
             return None
         row = db.execute(
-            """SELECT * FROM ideas WHERE status IN ('queued','discovered')
+            """SELECT * FROM ideas WHERE status='queued' OR (status='discovered' AND score > 0)
             ORDER BY status='queued' DESC, CASE WHEN status='queued' THEN priority END DESC,
                      score DESC, id LIMIT 1"""
         ).fetchone()
@@ -250,13 +250,23 @@ class Worker:
         web = self.web_enabled()
         if not items and not web:
             raise ModelError('No headlines could be collected and web search is unavailable')
+        venues = d.get('venues', [])
+        venue = None
+        if venues:
+            try:
+                cursor = max(0, int(get_control(self.db, 'venue_cursor', '0'))) % len(venues)
+            except (TypeError, ValueError):
+                cursor = 0
+            venue = venues[cursor]
         answer = self.ask(task, research.discovery_prompt(
-            self.config, sources.digest(items), existing, web, benchmark, feedback), use_web=web,
+            self.config, sources.digest(items), existing, web, benchmark, feedback, venue), use_web=web,
             timeout=self.runtime['discovery_timeout_seconds'])
         found = research.parse_discovery(answer.text)
         note = research.extract_json(answer.text).get('exploration_note')
         added = []
         with self.db:
+            if venue:
+                set_control(self.db, 'venue_cursor', (cursor + 1) % len(venues))
             if isinstance(note, str) and note.strip():
                 event(self.db, 'discovery', 'Exploration note: ' + note[:500])
             for item in found[: self.runtime['max_ideas_per_discovery']]:
@@ -265,6 +275,7 @@ class Worker:
                     added.append(idea_id)
             self.select_next()
         return {'found': len(found), 'added': len(added), 'headlines': len(items),
+                **({'venue': venue['name']} if venue else {}),
                 'web_search': answer.used_web}
 
     def research_step(self, task):

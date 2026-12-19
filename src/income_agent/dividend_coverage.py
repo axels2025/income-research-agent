@@ -66,15 +66,11 @@ def parse(body):
         values = tuple(map(number, (ocf, capex, paid)))
         if min(values[1:]) < 0:
             raise ValueError
-        fcf = values[0] - values[1]
-        if reported:
-            stated = number(reported[0])
-            if abs(stated - fcf) > abs(stated) * Decimal('0.005'):
-                raise ValueError
+        stated = number(reported[0]) if reported else None
         dates = date.fromisoformat(start), date.fromisoformat(stop)
         if [d.isoformat() for d in dates] != [start, stop]:
             raise ValueError
-        result[key] = (dates, values, (source.hostname, source.path.rstrip('/')))
+        result[key] = (dates, values, (source.hostname, source.path.rstrip('/')), stated)
     if set(result) != set(('FY',) if len(rows) == 1 else ('FY', 'YTD', 'PRIOR_YTD')):
         raise ValueError
     first, last = result['FY'][0]
@@ -100,6 +96,11 @@ def calculate(rows):
     return ocf-capex, paid
 
 
+def differs(row):
+    _, (ocf, capex, _), _, stated = row
+    return stated is not None and abs(stated - (ocf-capex)) > abs(stated) * Decimal('0.005')
+
+
 def check(idea, notes):
     bodies = {n['step']: n['body'] for n in notes if n['step'] in ('mechanics', 'evidence')}
     if (not eligible(idea) or any('```affo' in b for b in bodies.values())
@@ -109,9 +110,13 @@ def check(idea, notes):
     try:
         main, other = (parse(bodies.get(k, '')) for k in ('mechanics', 'evidence'))
         if not main:
-            return unknown + 'Missing mechanics data.'
+            main, other = other, None
+        if not main:
+            return unknown + 'No transcription supplied by either stage.'
         meta, rows = main
         status = 'unverified single transcription'
+        definition = any(map(differs, rows.values()))
+        confirmed = False
         if other:
             identity, refs = other
             if identity != meta or any(rows[k][:2] != refs[k][:2] for k in rows.keys() & refs.keys()):
@@ -119,16 +124,26 @@ def check(idea, notes):
             if refs.keys() - rows.keys():
                 return unknown + 'Missing interim in mechanics.'
             matches = sum(rows[k][2] != refs[k][2] for k in refs)
+            definition |= any(map(differs, refs.values()))
+            if any(rows[k][3] != refs[k][3] and None not in (rows[k][3], refs[k][3])
+                   for k in refs):
+                return unknown + 'Conflicting disclosures of issuer FCF.'
+            confirmed = matches == len(rows) and all(rows[k][3] == refs[k][3] for k in refs)
             if matches:
                 status = 'corroborated' if matches == len(rows) else 'partially corroborated'
+        if definition and not confirmed:
+            return unknown + 'Issuer FCF does not reconcile with OCF minus capex.'
         fcf, paid = calculate(rows)
     except (TypeError, ValueError, AttributeError, OverflowError, RecursionError):
-        return unknown + 'Invalid periods, cash flows, issuer FCF or source fields.'
+        return unknown + 'Invalid periods or sources, malformed block or invalid cash flows.'
     period = 'FY' if len(rows) == 1 else 'FY + YTD − PRIOR_YTD'
     end = rows['FY' if len(rows) == 1 else 'YTD'][0][1]
     coverage = f'{fcf/paid:.4f}×' if paid else 'not applicable'
     payout = f'{paid*100/fcf:.4f}%' if fcf > 0 else 'not meaningful'
     warning = ' — dividends not covered by FCF' if fcf < paid else ''
+    if 0 < paid <= fcf:
+        warning = f', FCF fall to 1× at trailing dividends paid: {(fcf-paid)*100/fcf:.2f}%'
+    note = ' Issuer FCF uses a different definition. Check uses OCF minus capex.' if definition else ''
     return (f'{meta[0]} TTM ending {end} ({period}, {status}), {meta[1]} {meta[2]}. '
             f'FCF {fcf:f}, common cash dividends {paid:f}, coverage {coverage}, '
-            f'payout {payout}, cash left {fcf-paid:f}{warning}.')
+            f'payout {payout}, cash left {fcf-paid:f}{warning}.{note}')

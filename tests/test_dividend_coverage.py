@@ -1,6 +1,7 @@
 import json
 import unittest
 from copy import deepcopy
+from pathlib import Path
 
 from income_agent import dividend_coverage as cash, research
 
@@ -25,6 +26,49 @@ class Coverage(unittest.TestCase):
 
     def result_text(self):
         return cash.check(self.idea, self.notes())
+
+    def test_saved_reports(self):
+        blocks = json.loads(Path(__file__).with_name('dividend_blocks.json').read_text())
+        results = {}
+        for key, (self.block, self.ref) in blocks.items():
+            results[key] = self.result_text()
+        self.assertEqual(sum('coverage unknown' not in r for r in results.values()), 5)
+        for key, phrases in {
+            '0052': ('FCF 23.650', 'dividends 11.612', 'unverified single transcription'),
+            '0082': ('FCF -520328', 'dividends 393450', 'not covered'),
+            '0084': ('FCF 10471', 'dividends 7881', ', corroborated)', 'different definition'),
+            '0086': ('Issuer FCF does not reconcile',),
+            '0081': ('No transcription supplied by either stage',),
+            '0090': ('No transcription supplied by either stage',),
+            'ROL': ('FCF 671.818', 'dividends 351.597', '1.9108×', '47.66%'),
+            'FNV': ('FCF 1856.2', 'dividends 311.9', '5.9513×'),
+        }.items():
+            for phrase in phrases:
+                self.assertIn(phrase, results[key])
+        self.assertNotIn('fall to', results['0082'])
+        self.block, self.ref = blocks['0084']
+        self.ref[-1][0][-1] = '8201'
+        self.assertIn('Conflicting', self.result_text())
+        self.ref = deepcopy(self.block)
+        self.assertIn('does not reconcile', self.result_text())
+
+    def test_fallback_and_basis(self):
+        notes = self.notes()
+        self.assertIn('unverified single', cash.check(self.idea, notes[1:]))
+        notes[0]['body'] = '```fcf\nbad\n```'
+        self.assertIn('unknown', cash.check(self.idea, notes))
+        task, _ = research.summary_prompt(self.idea, notes)
+        for phrase in ('forward coverage', 'less favourable', 'one-off cash-flow benefit'):
+            self.assertIn(phrase, task)
+        task, _ = research.summary_prompt({'title': 'Dividend REIT'}, notes)
+        self.assertNotIn('less favourable basis', task)
+        self.ref = []
+        self.block[-1] = self.rows[:1]
+        for paid in ('0', '21'):
+            self.rows[0][5] = paid
+            self.assertNotIn('fall to', self.result_text())
+        self.rows[0][5] = '20'
+        self.assertIn('paid: 0.00%', self.result_text())
 
     def test_roll(self):
         result = self.result_text()

@@ -965,7 +965,14 @@ def summary_prompt(idea, notes, figures=None):
     if cash:
         task += (' Use only the FCF check for trailing dividend coverage. If unknown or '
                  'conflicting omit trailing ratios. Label ratios with exact status and end '
-                 'date, distinguish interim data, cite filings and discuss competing uses of cash.')
+                 'date, distinguish interim data, cite filings and discuss competing uses of cash. '
+                 'In income.reliability mention any documented one-off cash-flow benefit and '
+                 'FCF definition difference. When the latest regular dividend differs from the '
+                 'trailing rate, state forward coverage beside trailing coverage and name the '
+                 'less favourable basis when both are known. Copy forward figures and one-off '
+                 'amounts only from notes, write "unknown" if absent. Treat the FCF fall to 1× '
+                 'at trailing dividends paid as a mechanical sensitivity only, never a safety '
+                 'rating or cut probability.')
         data += '\nFCF check output:\n' + cash
     if forex.eligible(idea):
         task += '\n' + forex.SUMMARY

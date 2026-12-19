@@ -1,0 +1,380 @@
+{
+  "0052": [
+    [],
+    [
+      "EVO",
+      "AUD",
+      "millions",
+      "2025-12-31",
+      [
+        [
+          "FY",
+          "2025-01-01",
+          "2025-12-31",
+          "25.565",
+          "0.911",
+          "11.011",
+          "https://embarkeducation.com.au/wp-content/uploads/2026/03/Embark-Early-Education-Limited-Annual-Report-2025.pdf",
+          "Page 31, Consolidated Statement of Cash Flows, 2025 column"
+        ],
+        [
+          "YTD",
+          "2026-01-01",
+          "2026-06-30",
+          "8.925",
+          "0.604",
+          "6.108",
+          "https://cdn-api.markitdigital.com/apiman-gateway/ASX/asx-research/1.0/file/2924-03127873-2A1693022",
+          "Page 9, Consolidated Statement of Cash Flows, Half Year 30 June 2026 column"
+        ],
+        [
+          "PRIOR_YTD",
+          "2025-01-01",
+          "2025-06-30",
+          "9.821",
+          "0.496",
+          "5.507",
+          "https://cdn-api.markitdigital.com/apiman-gateway/ASX/asx-research/1.0/file/2924-03127873-2A1693022",
+          "Page 9, Consolidated Statement of Cash Flows, Half Year 30 June 2025 column"
+        ]
+      ]
+    ]
+  ],
+  "0082": [
+    [],
+    [
+      "WTRG",
+      "USD",
+      "thousands",
+      "2025-12-31",
+      [
+        [
+          "FY",
+          "2025-01-01",
+          "2025-12-31",
+          "1010459",
+          "1429980",
+          "373821",
+          "https://www.sec.gov/Archives/edgar/data/78128/000007812826000050/wtrg-20251231x10k.htm",
+          "Consolidated Statements of Cash Flows, year ended December 31, 2025"
+        ],
+        [
+          "YTD",
+          "2026-01-01",
+          "2026-09-30",
+          "818229",
+          "1097778",
+          "296501",
+          "https://www.sec.gov/Archives/edgar/data/78128/000007812826000080/wtrg-20260930x10q.htm",
+          "Condensed Consolidated Statements of Cash Flows, nine months ended September 30, 2026"
+        ],
+        [
+          "PRIOR_YTD",
+          "2025-01-01",
+          "2025-09-30",
+          "804347",
+          "983089",
+          "276872",
+          "https://www.sec.gov/Archives/edgar/data/78128/000007812826000080/wtrg-20260930x10q.htm",
+          "Condensed Consolidated Statements of Cash Flows, comparative nine months ended September 30, 2025"
+        ]
+      ]
+    ]
+  ],
+  "0084": [
+    [
+      "PEP",
+      "USD",
+      "millions",
+      "2025-12-27",
+      [
+        [
+          "FY",
+          "2024-12-29",
+          "2025-12-27",
+          "12087",
+          "4415",
+          "7638",
+          "https://investor.pepsico.com/docs/pepsico-5v9wci20/media/Files/investors/q4-2025-earnings-release.pdf",
+          "Pages 8-9, Consolidated Statement of Cash Flows",
+          "8200"
+        ],
+        [
+          "YTD",
+          "2025-12-28",
+          "2026-09-05",
+          "7950",
+          "2182",
+          "5935",
+          "https://investor.pepsico.com/docs/pepsico-5v9wci20/media/Files/investors/q3-2026-earnings-release.pdf",
+          "Pages 7-8, Condensed Consolidated Statement of Cash Flows, 36 weeks ended September 5, 2026",
+          "5857"
+        ],
+        [
+          "PRIOR_YTD",
+          "2024-12-29",
+          "2025-09-06",
+          "5468",
+          "2499",
+          "5692",
+          "https://investor.pepsico.com/docs/pepsico-5v9wci20/media/Files/investors/q3-2026-earnings-release.pdf",
+          "Pages 7-8, Condensed Consolidated Statement of Cash Flows, 36 weeks ended September 6, 2025",
+          "3241"
+        ]
+      ]
+    ],
+    [
+      "PEP",
+      "USD",
+      "millions",
+      "2025-12-27",
+      [
+        [
+          "FY",
+          "2024-12-29",
+          "2025-12-27",
+          "12087",
+          "4415",
+          "7638",
+          "https://www.sec.gov/Archives/edgar/data/77476/000007747626000007/pep-20251227.htm",
+          "Consolidated Statement of Cash Flows, fiscal year ended December 27, 2025; MD&A Free Cash Flow reconciliation",
+          "8200"
+        ],
+        [
+          "YTD",
+          "2025-12-28",
+          "2026-09-05",
+          "7950",
+          "2182",
+          "5935",
+          "https://www.sec.gov/Archives/edgar/data/77476/000007747626000048/pep-20260905.htm",
+          "Condensed Consolidated Statement of Cash Flows, 36 weeks ended September 5, 2026; MD&A Free Cash Flow reconciliation",
+          "5857"
+        ],
+        [
+          "PRIOR_YTD",
+          "2024-12-29",
+          "2025-09-06",
+          "5468",
+          "2499",
+          "5692",
+          "https://www.sec.gov/Archives/edgar/data/77476/000007747626000048/pep-20260905.htm",
+          "Condensed Consolidated Statement of Cash Flows, comparative 36 weeks ended September 6, 2025; MD&A Free Cash Flow reconciliation",
+          "3241"
+        ]
+      ]
+    ]
+  ],
+  "0086": [
+    [],
+    [
+      "TXN",
+      "USD",
+      "millions",
+      "2025-12-31",
+      [
+        [
+          "FY",
+          "2025-01-01",
+          "2025-12-31",
+          "7153",
+          "4550",
+          "4999",
+          "https://www.sec.gov/Archives/edgar/data/97476/000009747626000059/txn-20251231.htm",
+          "Item 8, Consolidated Statements of Cash Flows; Item 7, Free cash flow reconciliation",
+          "2938"
+        ],
+        [
+          "YTD",
+          "2026-01-01",
+          "2026-09-30",
+          "7642",
+          "1653",
+          "3884",
+          "https://www.sec.gov/Archives/edgar/data/97476/000009747626000169/txn-20260930.htm",
+          "Part I, Item 1, Consolidated Statements of Cash Flows, nine months ended September 30, 2026"
+        ],
+        [
+          "PRIOR_YTD",
+          "2025-01-01",
+          "2025-09-30",
+          "4899",
+          "3625",
+          "3709",
+          "https://www.sec.gov/Archives/edgar/data/97476/000009747626000169/txn-20260930.htm",
+          "Part I, Item 1, Consolidated Statements of Cash Flows, nine months ended September 30, 2025"
+        ]
+      ]
+    ]
+  ],
+  "0081": [
+    [],
+    []
+  ],
+  "0090": [
+    [],
+    []
+  ],
+  "ROL": [
+    [
+      "ROL",
+      "USD",
+      "millions",
+      "2025-12-31",
+      [
+        [
+          "FY",
+          "2025-01-01",
+          "2025-12-31",
+          "678.107",
+          "28.086",
+          "327.901",
+          "https://www.rollins.com/investors/press-releases/detail/426/rollins-inc-reports-fourth-quarter-and-full-year-2025-financial-results",
+          "Consolidated Statements of Cash Flows, twelve months ended December 31, 2025; free cash flow reconciliation",
+          "650.021"
+        ],
+        [
+          "YTD",
+          "2026-01-01",
+          "2026-09-30",
+          "532.732",
+          "19.932",
+          "263.146",
+          "https://www.rollins.com/investors/press-releases/detail/444/rollins-inc-reports-third-quarter-2026-financial-results",
+          "Consolidated Statements of Cash Flows, nine months ended September 30, 2026; free cash flow reconciliation",
+          "512.800"
+        ],
+        [
+          "PRIOR_YTD",
+          "2025-01-01",
+          "2025-09-30",
+          "513.363",
+          "22.360",
+          "239.450",
+          "https://www.rollins.com/investors/press-releases/detail/444/rollins-inc-reports-third-quarter-2026-financial-results",
+          "Consolidated Statements of Cash Flows, comparative nine months ended September 30, 2025; free cash flow reconciliation",
+          "491.003"
+        ]
+      ]
+    ],
+    [
+      "ROL",
+      "USD",
+      "millions",
+      "2025-12-31",
+      [
+        [
+          "FY",
+          "2025-01-01",
+          "2025-12-31",
+          "678.107",
+          "28.086",
+          "327.901",
+          "https://www.sec.gov/Archives/edgar/data/84839/000008483926000008/rol-20251231.htm",
+          "Consolidated Statements of Cash Flows; Item 7 reconciliation of net cash provided by operating activities to free cash flow",
+          "650.021"
+        ],
+        [
+          "YTD",
+          "2026-01-01",
+          "2026-09-30",
+          "532.732",
+          "19.932",
+          "263.146",
+          "https://www.sec.gov/Archives/edgar/data/84839/000008483926000045/rol-20260930.htm",
+          "Page 8, Condensed Consolidated Statements of Cash Flows; reconciliation of net cash provided by operating activities to free cash flow",
+          "512.800"
+        ],
+        [
+          "PRIOR_YTD",
+          "2025-01-01",
+          "2025-09-30",
+          "513.363",
+          "22.360",
+          "239.450",
+          "https://www.sec.gov/Archives/edgar/data/84839/000008483926000045/rol-20260930.htm",
+          "Page 8, Condensed Consolidated Statements of Cash Flows, comparative nine-month column; reconciliation of net cash provided by operating activities to free cash flow",
+          "491.003"
+        ]
+      ]
+    ]
+  ],
+  "FNV": [
+    [
+      "FNV",
+      "USD",
+      "millions",
+      "2025-12-31",
+      [
+        [
+          "FY",
+          "2025-01-01",
+          "2025-12-31",
+          "1493.7",
+          "5.1",
+          "275.1",
+          "https://www.sec.gov/Archives/edgar/data/1456346/000110465926025955/fnv-20251231xex99d1.htm",
+          "Consolidated Statements of Cash Flows, year ended December 31, 2025; energy well equipment plus property and equipment"
+        ],
+        [
+          "YTD",
+          "2026-01-01",
+          "2026-09-30",
+          "1432.1",
+          "1.6",
+          "241.3",
+          "https://s201.q4cdn.com/345177888/files/content_files/FNV_News_Release_2026-11-11.pdf",
+          "Condensed Consolidated Statements of Cash Flows, nine months ended September 30, 2026; energy well equipment plus property and equipment"
+        ],
+        [
+          "PRIOR_YTD",
+          "2025-01-01",
+          "2025-09-30",
+          "1067.2",
+          "4.3",
+          "204.5",
+          "https://s201.q4cdn.com/345177888/files/content_files/FNV_News_Release_2026-11-11.pdf",
+          "Condensed Consolidated Statements of Cash Flows, nine months ended September 30, 2025 comparative column; energy well equipment plus property and equipment"
+        ]
+      ]
+    ],
+    [
+      "FNV",
+      "USD",
+      "millions",
+      "2025-12-31",
+      [
+        [
+          "FY",
+          "2025-01-01",
+          "2025-12-31",
+          "1493.7",
+          "5.1",
+          "275.1",
+          "https://www.sec.gov/Archives/edgar/data/1456346/000110465926032133/fnv-20251231xex99d3.htm",
+          "Consolidated Statements of Cash Flows, 2025 column, operating activities, acquisition of energy well equipment, acquisition of property and equipment, payment of dividends"
+        ],
+        [
+          "YTD",
+          "2026-01-01",
+          "2026-09-30",
+          "1432.1",
+          "1.6",
+          "241.3",
+          "https://www.sec.gov/Archives/edgar/data/1456346/000110465926125540/fnv-ex99d3.htm",
+          "Condensed Consolidated Statements of Cash Flows, nine months ended September 30 2026, operating activities, acquisition of energy well equipment, acquisition of property and equipment, payment of dividends"
+        ],
+        [
+          "PRIOR_YTD",
+          "2025-01-01",
+          "2025-09-30",
+          "1067.2",
+          "4.3",
+          "204.5",
+          "https://www.sec.gov/Archives/edgar/data/1456346/000110465926125540/fnv-ex99d3.htm",
+          "Condensed Consolidated Statements of Cash Flows, nine months ended September 30 2025 comparative column, operating activities, acquisition of energy well equipment, acquisition of property and equipment, payment of dividends"
+        ]
+      ]
+    ]
+  ]
+}

@@ -136,6 +136,12 @@ STEPS = [
         'Use kind purchase_tax, brokerage, levy, fx_conversion or quoted_spread and side buy or sell '
         '(full quoted spread once on buy). Use pct of capital OR fixed amount and ISO currency. '
         'Exclude embedded fees and scenarios, never estimate. Explain each missing kind in notes.\n'
+        '- Only for perks layered on unchanged holdings set layered_benefit=true, leave '
+        'gross_cash_yield_pct and unit income null and explain retained income in notes. '
+        'Exclude account switches and mortgage offsets.\n'
+        '- Rank by effective rate on example capital. For marginal bands include sourced '
+        'cash_benchmark.tiers as ascending objects with numeric up_to (cumulative balance) '
+        'and rate_pct covering all capital. Keep headline in rate_pct. Omit tiers for flat rates.\n'
         '- cash_benchmark: the best CURRENT ongoing, unconditional (no intro or bonus) cash '
         'rate available to an investor in {jurisdiction}, from the bank\'s own rate page, with '
         'its date. Never use an "illustrative" or "assumed" rate.\n'
@@ -642,6 +648,8 @@ def _parse_figures(text):
         if key in data:
             out[key] = data[key]
 
+    if data.get('layered_benefit') is True:
+        out['layered_benefit'] = True
     bench = data.get('cash_benchmark')
     if isinstance(bench, dict):
         rate = _value(bench.get('rate_pct'))
@@ -651,6 +659,7 @@ def _parse_figures(text):
             rate = None
         if rate is not None:
             out['cash_benchmark'] = {
+                **({'tiers': bench['tiers']} if 'tiers' in bench else {}),
                 'name': str(bench.get('name') or '')[:160], 'rate_pct': rate,
                 'url': _https(bench.get('url') or bench.get('source')),
                 'as_of': _as_of(bench.get('as_of')), 'conditions': str(bench.get('conditions') or '')[:300]}
@@ -782,19 +791,26 @@ def merge_figures(inputs, figures):
         sb = inputs.get('cash_benchmark') if isinstance(inputs.get('cash_benchmark'), dict) else {}
         sr, s_url = metrics.num(sb.get('rate_pct')), _https(sb.get('url'))
         fr = fb['rate_pct']
-        if sr is not None and s_url:
+        same_bank = s_url == fb['url'] or (fb['name'] and sb.get('name') == fb['name'])
+        schedule = same_bank and 'tiers' in fb
+        if sr is not None and s_url and not schedule:
             if _differs(sr, fr):
                 warnings.append(f'cash_benchmark: summary rate {sr:g}% ({sb.get("name") or "?"}, {s_url}) '
                                 f'differs from key figure {fr:g}% ({fb["name"] or "?"}, {fb["url"]}, '
                                 f'as of {fb["as_of"]}) by more than 5 %; summary benchmark kept.')
             else:  # both sourced and they agree: record where the figure was verified
+                if same_bank and fb.get('conditions') and fb['conditions'] != sb.get('conditions'):
+                    inputs['cash_benchmark'] = dict(
+                        sb, conditions=f"{sb.get('conditions') or ''}. {fb['conditions']}")
                 prov['cash_benchmark.rate_pct'] = {'value': sr, 'source': s_url,
                                                    'as_of': fb['as_of'], 'note': str(sb.get('name') or '')}
         else:
-            if sr is not None and _differs(sr, fr):
+            if sr is not None and not schedule and _differs(sr, fr):
                 warnings.append(f'cash_benchmark: unsourced summary rate {sr:g}% replaced by key figure '
                                 f'{fr:g}% ({fb["name"] or "?"}, {fb["url"]}, as of {fb["as_of"]}).')
             inputs['cash_benchmark'] = {k: fb[k] for k in ('name', 'rate_pct', 'url', 'conditions')}
+            if 'tiers' in fb:
+                inputs['cash_benchmark']['tiers'] = fb['tiers']
             prov['cash_benchmark.rate_pct'] = {'value': fr, 'source': fb['url'], 'as_of': fb['as_of'],
                                                'note': fb['name']}
 
@@ -822,6 +838,10 @@ def merge_figures(inputs, figures):
         inputs[TREATMENT] = treatment['value']
     elif figures.get(TREATMENT) is not None or claim not in (None, 'taxable'):
         warnings.append('Unsupported benefit_tax_treatment. Using taxable.')
+    if figures.get('layered_benefit') and not treatment:
+        for key in (TRAILING, RUN_RATE, 'gross_cash_yield_pct'):
+            inputs[key] = None
+            prov.pop(key, None)
     if prov:
         inputs['_provenance'] = prov
     return inputs, warnings
@@ -836,6 +856,8 @@ def figures_for_prompt(figures, limit=FIGURES_PROMPT_LIMIT):
             'track_record': figures.get('track_record'),
             'discrepancies': list(figures.get('discrepancies') or [])}
     dump = lambda: json.dumps(view, separators=(',', ':'), ensure_ascii=False)
+    if figures.get('layered_benefit'):
+        view['layered_benefit'] = True
     if figures.get('documented_costs'):
         view['documented_costs'] = list(figures['documented_costs'])
     for item in view['fields'].values():
@@ -856,6 +878,9 @@ def figures_for_prompt(figures, limit=FIGURES_PROMPT_LIMIT):
         text = dump()
     while len(text) > limit and view['fields']:
         view['fields'].popitem()
+        text = dump()
+    if len(text) > limit and isinstance(view.get('cash_benchmark'), dict):
+        view.pop('track_record', None)
         text = dump()
     return text if len(text) <= limit else '{}'
 
@@ -934,7 +959,12 @@ def summary_prompt(idea, notes, figures=None):
         'unknown and never estimate; percentages are percentage points (5.5 means 5.5%); '
         'per-unit amounts are in dollars, not cents. Choose ONE ongoing, unconditional cash '
         'benchmark available to an investor in the stated jurisdiction (no intro or bonus '
-        'rates) and use the same benchmark in verdict_reason. Software computes the after-tax '
+        'rates) and use the same benchmark in verdict_reason. Quote its effective rate on '
+        'example capital (weight each marginal tier by dollars in it, unknown if incomplete). '
+        'Copy headline and tiers unchanged into cash_benchmark. For layered perks lead '
+        'one_liner and verdict_reason with incremental net benefit or unknown plus conditional '
+        'ceiling. Retained income is context only, leave yield null and separate any switch gain. '
+        'Software computes the after-tax '
         'figures from these inputs.\n'
         'Rules for track_record: copy ONE proxy record from the notes, the one closest to the '
         'proposed implementation; every figure must come from the same window (never mix '

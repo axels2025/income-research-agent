@@ -1,5 +1,12 @@
 # Computed key numbers (`src/income_agent/metrics.py`)
 
+For marginal cash tiers the effective annual percentage is the sum of each
+band's dollars times its annual percentage, divided by example capital.
+Each band runs from the previous upper limit (initially zero) to its
+`up_to`, clipped to capital. Equal halves at 5.75% and 5.25% earn 5.50%.
+Invalid or incomplete schedules suppress comparisons. Without tiers the
+calculator retains the quoted rate and flags detected balance restrictions.
+
 ## Private interest savings
 
 `benefit_tax_treatment` defaults to `taxable`. Only the figures stage can supply

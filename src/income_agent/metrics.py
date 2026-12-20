@@ -222,6 +222,38 @@ def _first_year(items, v, tables, warnings, capital, home, quote, fx, cur, total
                    'rows': rows})
 
 
+def _blended_rate(tiers, capital):
+    if not isinstance(tiers, list):
+        return None
+    lower = weighted = 0
+    for band in tiers:
+        if not isinstance(band, dict):
+            return None
+        upper = num(band.get('up_to'))
+        rate = num(band.get('rate_pct'))
+        if upper is None or upper <= lower or rate is None or not 0 <= rate <= 15:
+            return None
+        weighted += max(0, min(capital, upper) - lower) * rate
+        lower = upper
+    return weighted / capital if lower >= capital else None
+
+
+def _limited_rate(conditions, capital):
+    for clause in re.split(r'[;\n]|\.\s+', str(conditions).lower()):
+        if re.search(r'do not apply to (?:the )?full', clause):
+            return True
+        for match in re.finditer(
+                r'(?:first|up to|below|under|capped at|limit(?: of)?|maximum|above|over|≤)'
+                r'\s*(?:aud|a?\$)?\s*([\d,]+(?:\.\d+)?)\s*(k\b)?', clause):
+            context = clause[max(0, match.start()-30):match.end()+25]
+            if re.search(r'protection|guarantee|fcs\b|insurance', context):
+                continue
+            amount = num(match[1].replace(',', ''))
+            if amount and amount * (1000 if match[2] else 1) < capital:
+                return True
+    return False
+
+
 def compute(inputs, profile=None, report=None, idea=None, extra_warnings=None):
     """Return {"values", "rows", "tables", "assumptions", "warnings", "inputs"}.
 
@@ -397,9 +429,19 @@ def _compute(inputs, profile, report, idea, warnings):
 
     # ---- benchmark ----------------------------------------------------------------
     bench_name = str(bench.get('name') or '').strip()
-    if bench_rate is None:
+    benchmark_basis = 'before tax'
+    if 'tiers' in bench and bench_rate is not None:
+        headline = bench_rate
+        bench_rate = _blended_rate(bench['tiers'], capital)
+        if bench_rate is not None:
+            benchmark_basis = f'{headline:.2f}% headline, effective on {_money(capital, cur)} before tax'
+    if bench_rate is None and 'tiers' in bench:
+        warnings.append('Cash benchmark rate may not apply to the full amount. Invalid or incomplete tiers, comparison skipped.')
+    elif bench_rate is None:
         warnings.append('No cash benchmark rate extracted; comparison with cash skipped.')
     else:
+        if 'tiers' not in bench and _limited_rate(bench.get('conditions'), capital):
+            warnings.append('Cash benchmark rate may not apply to the full amount. Verify balance limits.')
         if not 0 <= bench_rate <= 15:
             warnings.append(f'Cash benchmark rate {bench_rate} % is outside 0–15 %.')
         url = str(bench.get('url') or '')
@@ -561,7 +603,7 @@ def _compute(inputs, profile, report, idea, warnings):
         ('Yield after tax, before costs', 'after_tax_yield_before_costs_pct', '%', mt),
         ('Yield after tax and costs', 'after_tax_yield_pct', '%', mt),
         (f'Cash benchmark{": " + bench_name if bench_name else ""}', 'benchmark_rate_pct', '%',
-         'before tax'),
+         benchmark_basis),
         ('Cash benchmark after tax', 'benchmark_after_tax_pct', '%', mt),
         ('Excess over cash', 'excess_before_tax_pp', 'pp', 'before tax, after costs'),
         ('Excess over cash', 'excess_after_tax_pp', 'pp', mt + ', after costs'),

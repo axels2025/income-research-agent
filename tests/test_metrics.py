@@ -23,6 +23,48 @@ def warned(result, text):
     return any(text.lower() in w.lower() for w in result['warnings'])
 
 
+class CashBands(unittest.TestCase):
+    bands = [{'up_to': 50000, 'rate_pct': 5.75}, {'up_to': 250000, 'rate_pct': 5.25}]
+
+    def calculate(self, capital=100000, layered=False, **extra):
+        bank = dict(BENCH, name='AMP', rate_pct=5.75, as_of='2026-12-01')
+        figures = research.parse_figures(json.dumps(dict(
+            cash_benchmark=dict(bank, **extra), layered_benefit=layered)))
+        if 'tiers' in extra:
+            prompt = research.figures_for_prompt(figures)
+            self.assertLessEqual(len(prompt), 3000)
+            self.assertEqual(json.loads(prompt)['cash_benchmark']['tiers'], extra['tiers'])
+        inputs, warnings = research.merge_figures(dict(
+            capital=capital, gross_cash_yield_pct=5.5, round_trip_cost_pct=0,
+            cash_benchmark=bank), figures)
+        return metrics.compute(inputs, PROFILE, {'verdict': 'pilot'}, extra_warnings=warnings)
+
+    def test_marginal(self):
+        values = self.calculate(tiers=self.bands)['values']
+        self.assertEqual(values['benchmark_rate_pct'], 5.5)
+        self.assertEqual(values['benchmark_after_tax_pct'], 3.74)
+        self.assertEqual(values['excess_after_tax_pp'], 0)
+        for amount, rate in [(40000, 5.75), (50000, 5.75), (250000, 5.35)]:
+            self.assertEqual(self.calculate(amount, tiers=self.bands)['values']['benchmark_rate_pct'], rate)
+
+    def test_incomplete(self):
+        for bands in [[], None, self.bands[:1], self.bands[::-1], [{}]]:
+            result = self.calculate(tiers=bands)
+            self.assertTrue(warned(result, 'full amount'))
+            self.assertNotIn('benchmark_rate_pct', result['values'])
+
+    def test_conditions(self):
+        for condition, check in [('first A$50,000 only', True), ('deposit protection up to A$250,000', False)]:
+            result = self.calculate(300000, conditions=condition)
+            self.assertEqual(warned(result, 'full amount'), check)
+            self.assertEqual(result['values']['benchmark_rate_pct'], 5.75)
+
+    def test_cashback(self):
+        result = self.calculate(layered=True, tiers=self.bands)
+        self.assertNotIn('excess_after_tax_pp', result['values'])
+        self.assertFalse(warned(result, 'Verdict is pilot'))
+
+
 class TestFrankingThreshold(unittest.TestCase):
     divi = dict(WMX, price=11.5759, income_per_unit_run_rate_annual=.588,
                 income_per_unit_trailing_12m=.61512838, round_trip_cost_pct=.68,

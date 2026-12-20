@@ -2,8 +2,102 @@
 
 import sqlite3
 import unittest
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
 
 from selfimprove import loop
+
+
+class PlannerTests(unittest.TestCase):
+    valid = '# Proposed improvement\nFix allowlist\n# Plan\nAdd tests\nDIAGNOSIS: AGENT'
+    invalid = """_Written by Codex._
+
+# Evaluation
+
+The command allowlist prevents reading README.md, the cycle evidence files and Git history. No separate repository text reader is available. I cannot verify research quality, health problems or outstanding owner requests.
+
+# Proposed improvement
+
+Defer selection until the required evidence is accessible.
+
+# Plan
+
+Obtain read-only access to the specified files and Git history, then complete the health assessment, request prioritisation, financial fact-checking and implementation plan.
+
+# Expected effect & acceptance criteria
+
+A single evidence-backed improvement with measurable acceptance criteria and offline regression tests.
+
+# Risks
+
+Selecting an improvement now could overlook a mandatory repair or repeat a rejected proposal. The health diagnosis remains unverified.
+
+DIAGNOSIS: UNKNOWN"""
+
+    def test_structure(self):
+        self.assertTrue(loop.plan_problem(self.invalid))
+        self.assertFalse(loop.plan_problem(self.valid))
+        self.assertTrue(loop.plan_problem(self.valid.replace('Add tests', '')))
+        self.assertTrue(loop.plan_problem(self.valid.replace('Fix allowlist', '')))
+        short = '# Proposed improvement\nWait\nDIAGNOSIS: TRANSIENT'
+        self.assertFalse(loop.plan_problem(short, repair=True))
+        self.assertTrue(loop.plan_problem(short))
+
+    def test_rules(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(loop.os.environ, OPENAI_API_KEY='fake'):
+            root = Path(tmp)
+            def run(cmd, **kwargs):
+                Path(cmd[cmd.index('-o') + 1]).write_text('output')
+                return loop.subprocess.CompletedProcess(cmd, 0, '', '')
+
+            for role, edit, mode in [('plan', None, 'read-only'), ('implement', root, 'workspace-write')]:
+                with patch.object(loop.subprocess, 'run', side_effect=run) as call:
+                    loop.run_codex(role, '', root, root, edit)
+                cmd = call.call_args.args[0]
+                self.assertEqual(cmd[cmd.index('--sandbox') + 1], mode)
+                for phrase in ('cat', 'git log', 'Never commit, push', 'or read secrets',
+                               'Write only inside ' + (str(root) if edit else 'nowhere')):
+                    self.assertIn(phrase, call.call_args.kwargs['input'])
+
+    def cycle(self, second):
+        from income_agent.state import open_db
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = root / '0001'
+            folder.mkdir()
+            (folder / 'run.md').touch()
+            path = root / 'test.db'
+            answers = iter([self.invalid, second, 'VERDICT: REJECT'])
+            def agent(role, *args):
+                answer = next(answers)
+                (folder / f'{role}.codex.log').write_text(answer)
+                return answer
+
+            with patch.multiple(loop, CYCLES=root, WORKTREES=root, git=lambda *a, **k: '',
+                                db_connect=lambda: open_db(path)), patch.object(
+                                    loop, 'run_agent', side_effect=agent) as calls:
+                try:
+                    loop.Supervisor.run_cycle(None, None, health='ok')
+                except RuntimeError as exc:
+                    self.assertIn('Invalid planner response', str(exc))
+            self.assertEqual((folder / 'plan.first.codex.log').read_text(), self.invalid)
+            self.assertIn('valid DIAGNOSIS', calls.call_args_list[1].args[1])
+            db = open_db(path)
+            row = db.execute('SELECT * FROM improvements').fetchone()
+            db.close()
+            return row, [call.args[0] for call in calls.call_args_list]
+
+    def test_retry(self):
+        row, roles = self.cycle(self.valid)
+        self.assertEqual(roles, ['plan', 'plan', 'critique'])
+        self.assertEqual(row['plan'], self.valid)
+
+    def test_failure(self):
+        row, roles = self.cycle('network rate limit')
+        self.assertEqual(roles, ['plan', 'plan'])
+        self.assertEqual(row['status'], 'failed')
+        self.assertFalse(row['plan'])
 
 
 class TestLoop(unittest.TestCase):

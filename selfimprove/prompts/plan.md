@@ -41,6 +41,8 @@ Reply with ONLY Markdown in this structure:
 (one sentence headline, then the why)
 # Plan
 (files/functions to change, prompt/schema/code changes, new tests)
+(Only repair plans ending in TRANSIENT, NONE or SUPERVISOR may omit this section.
+Always include a non-empty Proposed improvement section.)
 # Expected effect & acceptance criteria
 (observable in the next research run, so a reviewer can verify it)
 # Risks

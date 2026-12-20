@@ -680,11 +680,31 @@ def run_claude(role, prompt, cwd, cycle_dir):
     return text
 
 
+def plan_problem(text, repair=False):
+    body, _, last = text.rstrip().rpartition('\n')
+    match = re.fullmatch(r'DIAGNOSIS: (AGENT|IMPLEMENTER|SUPERVISOR|TRANSIENT|NONE)', last)
+    if not match:
+        return 'End with a valid DIAGNOSIS line as specified.'
+    required = ['Proposed improvement']
+    if not repair or match[1] not in ('TRANSIENT', 'NONE', 'SUPERVISOR'):
+        required.append('Plan')
+    sections = re.split(r'(?m)^# (.+)$', body)
+    for heading in required:
+        if not any(title.strip() == heading and content.strip()
+                   for title, content in zip(sections[1::2], sections[2::2])):
+            return f'Include a non-empty # {heading} section.'
+    return ''
+
+
 CODEX_RULES = """
 
-(Run by Codex.) Read only inside {root}; write only inside {write}; run only `make test`,
-`make check`, unit tests, `git diff` and `git status`; never commit, push, delete
-outside the worktree, or read secrets (Keychain, ~/.ssh, ~/.codex, .env files).
+(Run by Codex.) Read-only inspection inside {root} is allowed with cat, head, tail,
+sed -n, rg, grep, ls, wc, git log, git show, git diff and git status.
+No human can answer questions. Do not ask for permission. Try the permitted read
+and report the actual error if it fails. Write only inside {write}.
+Never commit, push, delete outside the worktree, or read secrets (Keychain,
+~/.ssh, ~/.codex, .env files). Limit project execution to make test, make check
+and unit tests. Never run ./agent worker or other live or billable commands.
 Your sandbox has no network for shell commands, so the dashboard socket test is skipped;
 the supervisor re-runs the full test suite before deploying."""
 
@@ -727,7 +747,8 @@ def run_codex(role, prompt, cwd, cycle_dir, edit_root=None):
         diagnostic = (stderr or stdout).strip()[-300:]
         raise RuntimeError(f'{role} agent (codex) failed: {diagnostic}')
     text = f'_Written by Codex._\n\n{text}'
-    (cycle_dir / f'{role}.md').write_text(text)
+    if role != 'plan':
+        (cycle_dir / f'{role}.md').write_text(text)
     log(f'codex {role} finished')
     return text
 
@@ -897,11 +918,25 @@ class Supervisor:
             values = dict(cycle_id=imp, version=version, cycle_dir=cycle_dir, next_version=target, mode=mode)
 
             plan = previous['plan'] if previous and previous['plan'] else ''
+            if plan and plan_problem(plan, kind == 'repair'):
+                update(db, imp, plan='', critique='')
+                plan = ''
+                previous = None
             if not plan:
-                plan = run_agent('plan', render('plan', **values), ROOT, [], cycle_dir)
+                prompt = render('plan', **values)
+                plan = run_agent('plan', prompt, ROOT, [], cycle_dir)
+                problem = plan_problem(plan, kind == 'repair')
+                if problem:
+                    first = cycle_dir / 'plan.codex.log'
+                    if first.exists():
+                        first.replace(cycle_dir / 'plan.first.codex.log')
+                    plan = run_agent('plan', prompt + '\n\nCorrection: ' + problem, ROOT, [], cycle_dir)
+                    problem = plan_problem(plan, kind == 'repair')
+                    if problem:
+                        raise RuntimeError('Invalid planner response after retry. ' + problem)
             update(db, imp, step='critiquing', plan=plan)
             (cycle_dir / 'plan.md').write_text(plan)
-            diagnosis = (re.findall(r'DIAGNOSIS:\s*(AGENT|IMPLEMENTER|SUPERVISOR|TRANSIENT|NONE)', plan) or ['AGENT'])[-1]
+            diagnosis = plan.split()[-1]
             if kind == 'repair' and diagnosis in ('TRANSIENT', 'NONE'):
                 update(db, imp, status='resolved', step='', headline='Health check: nothing to fix',
                        summary=plan[-1500:])

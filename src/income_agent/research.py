@@ -259,12 +259,26 @@ def discovery_prompt(config, digest_text, existing_titles, web, benchmark=None, 
         "on the same A$100,000 at the profile marginal rate, or state what is unknown. Account for "
         "zero-interest tiers, balance conditions, withholding tax and franking where applicable. "
         "Cite dated public evidence for numbers with URLs in sources. Name the main loss risk in "
-        "summary for capital at risk. Higher yield alone cannot justify 5+ with capital risk.",
+        "summary for capital at risk. Higher yield alone cannot justify 5+ with capital risk. "
+        "Only for capital-at-risk finalists beating cash after tax, include in summary sourced "
+        "annualised total return after fund fees (3 or 5 years, or since inception if younger, "
+        "period and basis) and worst documented loss (dates and price, NAV or total return basis). "
+        "For individual bonds held to maturity use yield to maturity and credit risk instead. "
+        "Write unknown for each unavailable fact. Compare historical returns only with same-period "
+        "cash before investor tax, never today's rate (unknown if unavailable). Compare current "
+        "annual payout rate and historical return both before investor tax on matching bases "
+        "(NAV with NAV or market price with market price). Label mismatches as incomparable. "
+        "For funds check distribution funding, return of capital and persistent NAV erosion. "
+        "Neither missing evidence nor a payout gap proves erosion or return of capital.",
         "In why_now explain the investor advantage or unresolved question. Score 8–10 for a material "
         "advantage supported by evidence, 5–7 for a plausible advantage with explicit open questions, "
         "0–4 for inferior economics without compensation or no credible advantage. Missing evidence "
         "never raises scores. Unknown yield requires a specific reason for 5+. Non-yield benefits "
-        "such as inflation protection or diversification must be specific and sourced.",
+        "such as inflation protection or diversification must be specific and sourced. "
+        "For screened finalists score 0–2 if payout exceeds comparable return by more than "
+        "2 percentage points without sourced explanation or documented losses dwarf the annual "
+        "income premium. Otherwise score 3–4 for missing or mixed evidence, subject to stricter "
+        "caps above. Require a specific sourced advantage for 5+.",
     ])
     parts.append(forex.DISCOVERY)
     if web:
@@ -287,7 +301,7 @@ def discovery_prompt(config, digest_text, existing_titles, web, benchmark=None, 
         '{"ideas": [{"title": "short specific name", "category": "options|dividends|fixed '
         'income|credit|real assets|structured products|trading system|alternatives|business|other", "frequency": "monthly|'
         'quarterly|weekly|varies", "estimated_yield": "e.g. 0.5-1% per month (claimed)", '
-        '"risk": "low|medium|high|very high", "summary": "2-3 sentences", "why_now": "1 '
+        '"risk": "low|medium|high|very high", "summary": "3-5 sentences", "why_now": "1 '
         'sentence", "score": 0-10 attractiveness for this investor after risk, "sources": '
         '["https://..."]}], "exploration_note": "reason if no qualifying exploration idea or empty"}'
     )

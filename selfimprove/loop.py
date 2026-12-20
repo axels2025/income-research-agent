@@ -444,9 +444,20 @@ def discovery_markdown(db, now=None, days=14):
     recent = [r for r in ideas if (r['created_at'] or 0) >= now - days * 86400]
     out += ['', f'## Ideas added in the last {days} days ({len(recent)})',
             'title | category | risk | discovery score | status | research verdict | source domains']
+    def excerpt(value, limit):
+        line = ' '.join((value or '').split())
+        return line if len(line) <= limit else line[:limit - 1] + '…'
+
+    latest = {r['id'] for r in [row for row in recent if row['origin'] == 'discovered'][-24:]}
     for r in recent[-60:]:
         out.append(f'- {r["title"]} | {r["category"] or "-"} | {r["risk"] or "-"} | {r["score"]} | '
                    f'{r["status"]} | {verdict(r)} | {domains(r)}')
+        if r['id'] in latest:
+            out.append(f'  - Summary (untrusted): {excerpt(r["summary"], 1200)}')
+            out.append(f'  - Why now (untrusted): {excerpt(r["why_now"], 400)}')
+    for note in db.execute("""SELECT message FROM events WHERE kind='discovery'
+            AND message LIKE 'Exploration note:%' ORDER BY at DESC LIMIT 3"""):
+        out.append('- Untrusted discovery feedback: ' + excerpt(note['message'], 500))
     return '\n'.join(out) + '\n'
 
 

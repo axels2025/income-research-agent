@@ -407,12 +407,16 @@ class TestDiscoveryFocus(unittest.TestCase):
             (json.dumps({'found': 4, 'added': 3, 'headlines': 30, 'web_search': True, 'venue': 'ASX'}), loop.time.time(),
              loop.time.time()))
         idea = upsert_idea(self.db, {'title': 'Covered call ETF', 'category': 'options', 'risk': 'medium',
+                                     'summary': 'NAV\nloss', 'why_now': 'ASX\ncomparison ' + 'x' * 500,
                                      'sources': [{'url': 'https://www.example.com/a'}]})
         self.db.execute("UPDATE ideas SET status='complete',report=? WHERE id=?",
                         (json.dumps({'verdict': 'avoid'}), idea))
         self.db.commit()
         md = loop.discovery_markdown(self.db)
         self.assertIn('venue ASX', md)
+        self.assertIn('NAV loss', md)
+        self.assertIn('ASX comparison', md)
+        self.assertNotIn('x' * 401, md)
         self.assertIn('found 4, added 3', md)
         self.assertIn('Covered call ETF | options | medium', md)
         self.assertIn('example.com', md)

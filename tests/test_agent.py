@@ -155,6 +155,27 @@ class TestDiscoveryFloor(Base):
         w.clock = lambda: self.config['runtime']['discovery_hours'] * 3600
         self.assertEqual(w.select_next(), low)
 
+    def test_capital_screen(self):
+        for web in (True, False):
+            for venue in (None, dict(name='ASX', instruction='Compare funds')):
+                prompt = research.discovery_prompt(self.config, '', [], web, venue=venue)
+                for phrase in ('annualised total return', 'worst documented loss', 'same-period',
+                               'return of capital', 'yield to maturity', '0–2', '3–4',
+                               '2 percentage points', 'unknown for each', 'incomparable'):
+                    self.assertIn(phrase, prompt)
+
+    def test_discovery_explores_supported_payout_first(self):
+        summary = 'Issuer evidence. ' * 60 + 'NAV return supports payout. Worst loss unknown.'
+        reply = dict(ideas=[dict(title='Unsupported trust', score=2, summary='Unexplained payout gap'),
+                            dict(title='Covered income fund', score=4, summary=summary)])
+        backend = FakeBackend()
+        with mock.patch.dict(DISCOVERY, reply):
+            self.worker(backend).discover({'id': 1})
+        self.assertEqual(len(backend.timeouts), 1)
+        row = self.db.execute("SELECT * FROM ideas WHERE status='researching'").fetchone()
+        self.assertEqual(row['summary'], summary)
+        self.assertIn(summary, research.idea_brief(dict(row)))
+
     def test_context(self):
         from income_agent.runtime import discovery_context
 

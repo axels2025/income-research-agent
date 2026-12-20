@@ -94,6 +94,11 @@ STEPS = [
         'currency (ISO matching quote_currency), basis ("unadjusted_close") and repeat all six '
         'with second_ prefixes for a different vendor domain. Cite both actual observations '
         'for the same listing, currency and trading date within the last seven days.\n'
+        'Keep both observations even if vendor two omits closing basis. Use second_basis '
+        '"unstated_last" with second_timestamp (displayed exchange-local HH:MM, LSE) '
+        'or second_end_of_day:true only for explicitly dated EOD data. Never infer EOD. '
+        'For conflicting primary evidence return null and explain. For listed securities '
+        'with null price give top-level price_unavailable_reason.\n'
         '- Only for conventional unleveraged bond funds, include top-level duration from '
         'the same issuer product page as NAV, within 31 days of today and NAV date. '
         'Use {"kind":"effective","instrument":"bond_fund","ticker":"ticker in idea title",'
@@ -459,7 +464,23 @@ def _secondary_close(raw, quote):
     if a['currency'] != b['currency'] or not re.fullmatch('[A-Z]{3}', str(a['currency'])) or (
             quote is not None and quote != a['currency']):
         return None, 'currency mismatch'
-    if any(obs['basis'] != 'unadjusted_close' for obs in (a, b)):
+    tier = 'secondary'
+    if raw.get('primary_conflict'):
+        return None, 'conflicting primary evidence'
+    if a['basis'] == 'unadjusted_close' and b['basis'] == 'unstated_last':
+        tier = 'indicative'
+        stamp = raw.get('second_timestamp')
+        if stamp is not None:
+            if (a['security'].split(':')[0] not in ('LSE', 'XLON')
+                    or not isinstance(stamp, str)
+                    or not re.fullmatch(r'(?:16:[3-5]\d|1[7-9]:[0-5]\d|2[0-3]:[0-5]\d)', stamp)):
+                return None, 'cannot establish post-session London timestamp'
+            b['timestamp'] = stamp
+        elif raw.get('second_end_of_day') is True:
+            b['end_of_day'] = True
+        else:
+            return None, 'missing session timestamp or dated EOD evidence'
+    elif any(obs['basis'] != 'unadjusted_close' for obs in (a, b)):
         return None, 'requires unadjusted closes'
     for obs in (a, b):
         value = obs['value']
@@ -471,7 +492,7 @@ def _secondary_close(raw, quote):
     floor = Decimal('0.02') if a['currency'] == 'USD' else Decimal(0)
     if high - low > max(floor, low * Decimal('0.005')):
         return None, (f'exceeds tolerance: {high} ({a["source"]}) vs {low} ({b["source"]})')
-    return dict(a, tier='secondary', **{'second_' + k: v for k, v in b.items()}), ''
+    return dict(a, tier=tier, **{'second_' + k: v for k, v in b.items()}), ''
 
 
 TRAILING = 'income_per_unit_trailing_12m'
@@ -639,6 +660,11 @@ def _parse_figures(text):
         if TRAILING not in fields:
             fields.pop(RUN_RATE, None)
     raw_price = data.get('price')
+    if 'price' in data and raw_price is None and (TRAILING in fields or RUN_RATE in fields):
+        out['price_rejected'] = True
+        fields.pop('gross_cash_yield_pct', None)
+    if raw_price is None and isinstance(data.get('price_unavailable_reason'), str):
+        warnings.append('Price unavailable: ' + data['price_unavailable_reason'][:300])
     if isinstance(raw_price, dict) and raw_price.get('tier', 'primary') != 'primary' and price is None:
         out['price_rejected'] = True
         fields.pop('gross_cash_yield_pct', None)
@@ -744,11 +770,19 @@ def merge_figures(inputs, figures):
                                 f'{item["second_source"]}) not confirmed by issuer. '
                                 'Vendors may share an upstream feed.')
             continue
-        if key == 'price' and item.get('tier') == 'secondary':
+        if key == 'price' and item.get('tier') in ('secondary', 'indicative'):
             if sv is not None and s_src and s_src not in (item['source'], item['second_source']):
                 warnings.append('Summary cites another price source. Secondary close omitted.')
+                if item['tier'] == 'indicative':
+                    inputs.update(price=None, gross_cash_yield_pct=None)
                 continue
             inputs[key] = fv
+            if item['tier'] == 'indicative':
+                missing = item['source'] if item['basis'] == 'unstated_last' else item['second_source']
+                warnings.append(f'Indicative price from {item["source"]} and {item["second_source"]}. '
+                                f'Closing basis unstated at {missing}. Market price unverified.')
+                prov[key] = dict(item)
+                continue
             prov[key] = dict(item)
             warnings.append(
                 f'Secondary price {item["currency"]} {fv} from two market-data vendors on '
@@ -972,7 +1006,11 @@ def summary_prompt(idea, notes, figures=None):
         "record's currency, not today's rate (put-write and buy-write index returns already "
         'include collateral interest); null when unknown, never estimate; set track_record '
         'to null if the notes name no record.\n'
-        + ('Rules for key_figures: A secondary price is the higher of two vendor closes. '
+        + ('For indicative prices label all dependent figures indicative and cite both vendors. '
+        'In one_liner explicitly say unverified market price for indicative or missing prices '
+        'when quoting a yield or income per capital from unit payouts. Exclude per-unit only '
+        'payouts, deposits, offsets and contractual coupons. '
+           'Rules for key_figures: A secondary price is the higher of two vendor closes. '
            'Label it secondary, cite both vendors and never claim exchange confirmation. '
            'Without a key price do not present a price-derived yield as verified. '
            'For secondary income cite both vendors, disclose no issuer confirmation and '
@@ -1068,7 +1106,7 @@ def _bond_duration(observation, idea, inputs):
             rf'\b{re.escape(ticker)}\b', title):
         return None
     price = inputs.get('_provenance', {}).get('price', {})
-    if price.get('tier') == 'secondary':
+    if price.get('tier') in ('secondary', 'indicative'):
         return None
     source = _https(d.get('source'))
     if source != price.get('source') or not re.fullmatch(r'https://[\w.-]+\.[a-zA-Z]+/[^\s]+', source):
@@ -1131,6 +1169,15 @@ def parse_summary(text, fallback_sources, profile=None, idea=None, figures=None)
     elif not isinstance(inputs, dict):
         data['metrics_inputs'] = {}
     data['metrics'] = metrics.compute(inputs, profile, data, idea, extra)
+    merged = data['metrics_inputs']
+    indicative = merged.get('_provenance', {}).get('price', {}).get('tier') == 'indicative'
+    headline = data['one_liner']
+    missing = merged.get('price') is None and any(
+        metrics.num(merged.get(k)) is not None for k in (TRAILING, RUN_RATE))
+    if (indicative or missing) and not re.search(r'\b(deposit|offset|coupon)s?\b', headline, re.I):
+        if (re.search(r'\d\s*%|[$£€]\s*[\d,.]+.*\b(?:per|on|for every)\s+(?:A?[$£€]|AUD)', headline)
+                and 'unverified' not in headline.lower()):
+            data['one_liner'] = headline.rstrip('. ') + '. Figures assume an unverified market price.'
     values = data['metrics']['values']
     if 'first_year_edge' in values:
         currency = (profile or {}).get('currency', '')

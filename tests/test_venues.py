@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -23,6 +24,38 @@ class VenueTests(unittest.TestCase):
         self.worker.headlines = lambda *args: []
         self.worker.web_enabled = lambda: True
         self.worker.ask = Mock(return_value=Mock(text='{"ideas":[]}', used_web=True))
+
+    def test_screening_memory(self):
+        from income_agent.state import enqueue, claim
+        row = dict(name='Rare Note', market='ASX', outcome='rejected',
+                   reason='No\nprice', url='https://example.org/a')
+        set_control(self.db, 'venue_cursor', 6)
+        def run(index, **extra):
+            self.worker.ask.return_value.text = json.dumps(dict(ideas=[], **extra))
+            enqueue(self.db, 'discover', 'search', f'discover:{index}')
+            self.db.commit()
+            self.worker.run_task(claim(self.db, 600, 3))
+            self.assertEqual(self.worker.ask.call_count, index)
+            return self.worker.ask.call_args.args[1]
+
+        run(1, screened=[row] * 25)
+        result = json.loads(self.db.execute('SELECT result FROM tasks').fetchone()[0])
+        self.assertEqual(result['venue'], 'Listed income notes')
+        self.assertEqual(len(result['screened']), 20)
+        self.assertEqual(run(2).count('Rare Note | No price'), 1)
+        self.db.execute("UPDATE tasks SET updated_at=1 WHERE id=1")
+        self.db.execute("UPDATE tasks SET result='{}' WHERE id=2")
+        self.db.commit()
+        self.assertNotIn('Rare Note', run(3, screened='bad'))
+
+    def test_screening_validation(self):
+        from income_agent.research import screening_log
+        row = dict(name='a'*200, market='b'*200, outcome='returned',
+                   reason='c'*200, url='https://example.org')
+        for value in (None, {}, 'bad', [None, {}, dict(row, url='http://example.org')]):
+            self.assertEqual(screening_log(value), [])
+        item, = screening_log([row])
+        self.assertEqual([len(item[k]) for k in ('name', 'market', 'reason')], [100, 60, 160])
 
     def test_rotation(self):
         venues = self.config['discovery']['venues']

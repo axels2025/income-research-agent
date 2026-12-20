@@ -399,6 +399,17 @@ class TestDiscoveryFocus(unittest.TestCase):
         self.assertIn('discovery_after.md', loop.render('review', version='0.2.0', base_version='0.1.0',
                                                         headline='h', cycle_dir='/tmp/c'))
 
+    def test_screening_evidence(self):
+        import json
+        row = dict(name='Note A', market='ASX', outcome='rejected',
+                   reason='No\nprice', url='https://example.org/a')
+        self.db.execute("""INSERT INTO tasks(kind,title,dedupe_key,payload,status,result,created_at,updated_at)
+            VALUES('discover','d','discover:1','{}','complete',?,1,1)""",
+            (json.dumps({'screened': [row, dict(row, outcome='returned')]}),))
+        md = loop.discovery_markdown(self.db)
+        self.assertIn('screened 2, rejected 1', md)
+        self.assertIn('ASX | Note A | No price', md)
+
     def test_discovery_markdown_summarises_runs_and_ideas(self):
         import json
         from income_agent.state import upsert_idea

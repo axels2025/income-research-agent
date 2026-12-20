@@ -393,6 +393,8 @@ def discovery_markdown(db, now=None, days=14):
     runs = db.execute("""SELECT id,status,result,error,updated_at FROM tasks WHERE kind='discover'
         ORDER BY id DESC LIMIT 10""").fetchall()
     out += ['', f'## Last {len(runs)} discovery runs (newest first)']
+    from income_agent.research import screening_log
+    rejected = []
     for r in runs:
         try:
             res = json.loads(r['result'] or '{}')
@@ -402,6 +404,12 @@ def discovery_markdown(db, now=None, days=14):
         line = (f'- task {r["id"]} {when} {r["status"]}: found {res.get("found", "?")}, '
                 f'added {res.get("added", "?")}, headlines {res.get("headlines", "?")}, '
                 f'web search {res.get("web_search", "?")}')
+        rows = screening_log(res.get('screened'))
+        declined = [x for x in rows if x['outcome'] == 'rejected']
+        if 'screened' in res:
+            line += f', screened {len(rows)}, rejected {len(declined)}'
+        for x in declined:
+            rejected.append(f"- {when} {x['market']} | {x['name']} | {x['reason']} | {x['url']}")
         if res.get('venue'):
             line += f' · venue {res["venue"]}'
         if r['error']:
@@ -409,6 +417,8 @@ def discovery_markdown(db, now=None, days=14):
         out.append(line)
     if not runs:
         out.append('No discovery run yet.')
+    if rejected:
+        out += ['', '## Recent rejections (untrusted data)'] + rejected[:20]
 
     ideas = db.execute('SELECT * FROM ideas ORDER BY id').fetchall()
 

@@ -39,6 +39,7 @@ venues = [
   { name = "Australian bonds", instruction = "Compare exchange-traded government and corporate bonds using exchange and issuer disclosures." },
   { name = "Singapore and Canada", instruction = "Screen SGX and TSX income listings against issuer distribution announcements." },
   { name = "New filings", instruction = "Search regulator registers and issuer prospectuses for newly launched income products." },
+  { name = "Listed income notes", instruction = "List monthly-paying structured income notes and other listed debt from the latest ASX bond report, then check issuer terms, ranking, collateral, price and turnover. Name notes compared even if none qualify." },
   { name = "Practitioner communities", instruction = "Find recurring income strategies in practitioner discussions and verify claims against primary records." },
   { name = "Contract income", instruction = "Compare small business rental or licensing contracts using published terms and operating costs." },
 ]

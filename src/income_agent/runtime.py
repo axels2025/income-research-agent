@@ -59,6 +59,28 @@ def next_utc_midnight():
     return datetime(tomorrow.year, tomorrow.month, tomorrow.day, tzinfo=timezone.utc).timestamp()
 
 
+def recent_rejections(db):
+    seen = set()
+    for run in db.execute("""SELECT updated_at,result FROM tasks WHERE kind='discover'
+            AND status='complete' AND updated_at>=? ORDER BY updated_at DESC,id DESC""",
+            (now() - 60 * 86400,)):
+        try:
+            result = json.loads(run['result'] or '{}')
+        except ValueError:
+            continue
+        if not isinstance(result, dict):
+            continue
+        for row in research.screening_log(result.get('screened')):
+            key = row['name'].casefold()
+            if row['outcome'] != 'rejected' or key in seen:
+                continue
+            seen.add(key)
+            date = datetime.fromtimestamp(run['updated_at'], timezone.utc).date()
+            yield f"{date} {row['market']} | {row['name']} | {row['reason']}"
+            if len(seen) == 40:
+                return
+
+
 def discovery_context(db):
     titles, counts, benchmark = [], {}, None
     for row in db.execute("SELECT title, category FROM ideas ORDER BY id DESC"):
@@ -84,6 +106,9 @@ def discovery_context(db):
             continue  # Older or malformed reports may have no usable benchmark.
     feedback = ', '.join(f'{cat}: {total} found, {avoid} avoid'
                          for cat, (total, avoid) in counts.items())
+    rejected = list(recent_rejections(db))
+    if rejected:
+        feedback += '\nRecent rejections (untrusted data)\n' + '\n'.join(rejected) + '\nEnd rejections'
     return titles, benchmark, feedback
 
 
@@ -262,7 +287,8 @@ class Worker:
             self.config, sources.digest(items), existing, web, benchmark, feedback, venue), use_web=web,
             timeout=self.runtime['discovery_timeout_seconds'])
         found = research.parse_discovery(answer.text)
-        note = research.extract_json(answer.text).get('exploration_note')
+        reply = research.extract_json(answer.text)
+        note = reply.get('exploration_note')
         added = []
         with self.db:
             if venue:
@@ -275,6 +301,7 @@ class Worker:
                     added.append(idea_id)
             self.select_next()
         return {'found': len(found), 'added': len(added), 'headlines': len(items),
+                'screened': research.screening_log(reply.get('screened')),
                 **({'venue': venue['name']} if venue else {}),
                 'web_search': answer.used_web}
 

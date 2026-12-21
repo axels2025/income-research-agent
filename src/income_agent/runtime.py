@@ -338,7 +338,7 @@ class Worker:
             raise Blocked('Research notes missing for: ' + ', '.join(sorted(missing)))
         figures_note = next((n for n in notes if n['step'] == 'figures'), None)
         figures = research.parse_figures(figures_note['body']) if figures_note else {}
-        extra, data = research.summary_prompt(idea, notes, figures)
+        extra, data = research.summary_prompt(idea, notes, figures, self.config['profile'])
         answer = self.ask(task, data, use_web=False, extra_instructions=extra)
         all_sources = [s for n in notes for s in n['sources']]
         report = research.parse_summary(answer.text, all_sources, self.config['profile'], idea,

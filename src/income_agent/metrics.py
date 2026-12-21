@@ -649,8 +649,13 @@ def _compute(inputs, profile, report, idea, warnings):
             text = f'{x:,.2f}'
         else:
             text = _money(x, cur)
+        if 'withdrawal_condition' in inputs and key.startswith('cash_per_'):
+            label = label.replace('Cash income', 'Interest earned').replace('Cash per', 'Interest earned per')
+            basis = 'before tax if every month qualifies, spendability depends on withdrawals'
         rows.append({'label': label, 'value': text, 'basis': basis})
 
+    if 'withdrawal_condition' in inputs:
+        _withdrawals(inputs['withdrawal_condition'], v, rows, capital, cur, m, warnings)
     duration = field('effective_duration_years')
     provenance = inputs.get('_provenance')
     edge = v.get('excess_after_tax_pp')
@@ -805,6 +810,46 @@ def _compute(inputs, profile, report, idea, warnings):
             table['title'] += ' — indicative calculation (unverified market price)'
     return {'values': {k: _round(x) for k, x in v.items()}, 'rows': rows, 'tables': tables,
             'assumptions': assumptions, 'warnings': warnings, 'inputs': inputs}
+
+
+WITHDRAWAL_LABELS = ('Spendable interest', 'Interest retained', 'Interest withdrawn with replacement',
+                     'One sacrificed month per year, uneven withdrawals')
+
+
+def _withdrawals(rule, v, rows, capital, cur, tax, warnings):
+    gross = v.get('gross_yield_pct')
+    if not rule or gross is None or gross < rule['fallback_rate_pct']:
+        rows.append(dict(label='Spendable interest', value='unknown', basis='Check qualification terms'))
+        if rule:
+            warnings.append('Qualifying rate missing or below fallback. Spendable interest unknown.')
+        return
+    basis = ('Constant principal, equal months, unchanged rates, before costs. '
+             f'{rule["source"]} ({rule["as_of"]})')
+    monthly = capital * gross / 1200
+    net = monthly * (1 - tax)
+    rows.append(dict(label='Interest retained', value=_money(net * 12, cur) + ' earned after tax per year',
+                     basis='None withdrawn. ' + basis))
+    if rule['kind'] == 'no_withdrawals':
+        detail = 'Replacement cannot restore eligibility'
+        note = f'Any withdrawal triggers {rule["fallback_rate_pct"]:g}% annual fallback that month'
+    else:
+        credit = monthly if rule['interest_counts_toward_growth'] else 0
+        growth = rule['minimum_growth']
+        replacement = max(0, net + growth - credit)
+        spend = max(0, net - replacement)
+        v['monthly_spendable'] = spend
+        detail = f'{cur}{spend:,.2f} net spending cash per month'
+        note = (f'Withdraw {cur}{net:,.2f}, contribute {cur}{replacement:,.2f}. '
+                f'External funding gap {cur}{max(0, replacement - net):,.2f} before paying tax. '
+                'Tax reserve stays in account. Contributions remain savings.')
+    rows.append(dict(label='Interest withdrawn with replacement', value=detail, basis=note))
+    rate = (11 * gross + rule['fallback_rate_pct']) * (1 - tax) / 12
+    v['one_missed_month_after_tax_pct'] = rate
+    benchmark = v.get('benchmark_after_tax_pct')
+    comparison = 'unknown' if benchmark is None else f'{benchmark:.3f}%'
+    rows.append(dict(label='One sacrificed month per year, uneven withdrawals',
+                     value=f'{_money(capital * rate / 100, cur)} after tax ({rate:.3f}% vs cash {comparison})',
+                     basis='11 qualifying months plus one fallback month. ' + basis))
 
 
 def _track_record(tr, v, tables, warnings, *, m, rates, bench_rate, cost_drag, capital, cur,

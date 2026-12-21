@@ -213,8 +213,8 @@ class TestForex(Base):
                 parts.extend(research.summary_prompt(idea, []))
             hashes.append(hashlib.sha256(json.dumps(parts).encode()).hexdigest())
         self.assertEqual(hashes, [
-            'a52910e2418245626ccdc502adce9987f78671a8e0f2828cd10d2fa5b9d138c1',
-            'a5d9740ef0ea8e8fe369f9d132973c674be348e68854a9d64bec5565fe942951'])
+            '3191b2c858e847a346d2d94f6a7064fb543545e2356d357199229175b54236d6',
+            '10cd6f237e1ec3f08f7bc71ca21358d11e7c1177e4a177384686f3fb568677e7'])
 
     def test_forex_isolation(self):
         from income_agent import forex

@@ -692,3 +692,59 @@ class TestDashboardSafety(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class WithdrawalCases(unittest.TestCase):
+    rule = dict(kind='balance_growth', minimum_growth=1, interest_counts_toward_growth=False,
+                fallback_rate_pct=0, source='https://example.org/rules', as_of='2026-12-01')
+
+    def calculate(self, **data):
+        figures = research.parse_figures(json.dumps(data))
+        inputs, warnings = research.merge_figures(dict(
+            capital=100000, gross_cash_yield_pct=5.6, round_trip_cost_pct=0,
+            payments_per_year=12, cash_benchmark=BENCH), figures)
+        return metrics.compute(inputs, PROFILE, extra_warnings=warnings)
+
+    def test_growth(self):
+        figures = research.parse_figures(json.dumps(dict(
+            withdrawal_condition=self.rule, gross_cash_yield_pct=dict(
+                value=5.6, source=self.rule['source'], as_of=self.rule['as_of']))))
+        task, data = research.summary_prompt(dict(title='Savings'), [], figures, PROFILE)
+        self.assertIn('withdrawal restriction', task)
+        self.assertIn('3,491', data)
+        result = self.calculate(withdrawal_condition=self.rule)
+        values = result['values']
+        self.assertEqual(values['gross_yield_pct'], 5.6)
+        self.assertEqual(values['after_tax_yield_pct'], 3.808)
+        self.assertAlmostEqual(values['one_missed_month_after_tax_pct'], 3.491, places=3)
+        self.assertEqual(values['monthly_spendable'], 0)
+        rows = str(result['rows'])
+        for phrase in ('Interest earned per month', 'Interest earned per payment',
+                       '1.00 before paying tax', '3,808', '3,491', '3.740%'):
+            self.assertIn(phrase, rows)
+
+    def test_unrestricted(self):
+        ordinary = self.calculate()
+        deposit = self.calculate(deposit_only=True)
+        self.assertEqual(ordinary, deposit)
+        self.assertIn('Cash income per month', str(ordinary['rows']))
+        self.assertNotIn('withdrawal', str(ordinary).lower())
+
+    def test_interest_counts(self):
+        rule = dict(self.rule, interest_counts_toward_growth=True, minimum_growth=200)
+        result = self.calculate(withdrawal_condition=rule)
+        self.assertAlmostEqual(result['values']['monthly_spendable'], 266.6667, places=3)
+
+    def test_forbidden(self):
+        result = self.calculate(withdrawal_condition=dict(self.rule, kind='no_withdrawals',
+                                                          fallback_rate_pct=2))
+        self.assertIn('cannot restore', str(result['rows']))
+        self.assertAlmostEqual(result['values']['one_missed_month_after_tax_pct'], 3.604)
+
+    def test_missing_evidence(self):
+        for field in ('source', 'fallback_rate_pct'):
+            rule = self.rule.copy()
+            del rule[field]
+            result = self.calculate(withdrawal_condition=rule)
+            self.assertTrue(warned(result, 'Spendable income unknown'))
+            self.assertIn('unknown', str(result['rows'][-1]))

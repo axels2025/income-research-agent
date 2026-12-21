@@ -141,6 +141,12 @@ STEPS = [
         'Use kind purchase_tax, brokerage, levy, fx_conversion or quoted_spread and side buy or sell '
         '(full quoted spread once on buy). Use pct of capital OR fixed amount and ISO currency. '
         'Exclude embedded fees and scenarios, never estimate. Explain each missing kind in notes.\n'
+        '- Only for monthly savings bonuses lost on withdrawals or insufficient net growth '
+        'include top-level withdrawal_condition with kind (no_withdrawals or balance_growth), '
+        'minimum_growth (monthly currency amount), interest_counts_toward_growth (boolean), '
+        'fallback_rate_pct (annual percent for failed month), source (issuer https URL), '
+        'as_of (YYYY-MM-DD). Use null for unknown or inapplicable fields. Verify comparison '
+        'dates and credit timing. Omit for deposit-only rules allowing immediate withdrawal.\n'
         '- Only for perks layered on unchanged holdings set layered_benefit=true, leave '
         'gross_cash_yield_pct and unit income null and explain retained income in notes. '
         'Exclude account switches and mortgage offsets.\n'
@@ -448,6 +454,31 @@ def _value(raw):
     return metrics.num(raw.get('value') if isinstance(raw, dict) else raw)
 
 
+def _withdrawal(raw):
+    if not isinstance(raw, dict):
+        return None
+    source = _https(raw.get('source'))
+    try:
+        stamp = date.fromisoformat(raw.get('as_of'))
+        if not urlsplit(source).hostname:
+            return None
+    except (TypeError, ValueError):
+        return None
+    rate = metrics.num(raw.get('fallback_rate_pct'))
+    if rate is None or not 0 <= rate <= 15:
+        return None
+    rule = dict(kind=raw.get('kind'), source=source, as_of=stamp.isoformat(),
+                fallback_rate_pct=rate)
+    if rule['kind'] == 'no_withdrawals':
+        return rule
+    growth = metrics.num(raw.get('minimum_growth'))
+    counts = raw.get('interest_counts_toward_growth')
+    if (rule['kind'] == 'balance_growth' and isinstance(counts, bool)
+            and growth is not None and growth >= 0):
+        return dict(rule, minimum_growth=growth, interest_counts_toward_growth=counts)
+    return None
+
+
 def parse_figures(text):
     """Parse the key-figures JSON block. Never raises; returns {} when there is none.
 
@@ -680,6 +711,10 @@ def _parse_figures(text):
              f'sums {t12["count"]:g} declarations but payments_per_year is {payments:g} '
              '(double-counted or missing payout?)')
     out = {'fields': fields}
+    if 'withdrawal_condition' in data:
+        out['withdrawal_condition'] = _withdrawal(data['withdrawal_condition'])
+        if not out['withdrawal_condition']:
+            warnings.append('Withdrawal condition incomplete or invalid. Spendable income unknown.')
     items = metrics.valid_costs(data.get('documented_costs'), warnings)
     if items:
         out['documented_costs'] = items
@@ -772,6 +807,9 @@ def merge_figures(inputs, figures):
     own = inputs.get('input_sources') if isinstance(inputs.get('input_sources'), dict) else {}
     prov = {}
     inputs.pop('documented_costs', None)
+    inputs.pop('withdrawal_condition', None)
+    if 'withdrawal_condition' in figures:
+        inputs['withdrawal_condition'] = figures['withdrawal_condition']
     items = metrics.valid_costs(figures.get('documented_costs'), warnings)
     if items:
         inputs['documented_costs'] = items
@@ -925,6 +963,8 @@ def figures_for_prompt(figures, limit=FIGURES_PROMPT_LIMIT):
             'track_record': figures.get('track_record'),
             'discrepancies': list(figures.get('discrepancies') or [])}
     dump = lambda: json.dumps(view, separators=(',', ':'), ensure_ascii=False)
+    if 'withdrawal_condition' in figures:
+        view['withdrawal_condition'] = figures['withdrawal_condition']
     if figures.get('layered_benefit'):
         view['layered_benefit'] = True
     if figures.get('documented_costs'):
@@ -998,7 +1038,7 @@ SUMMARY_SCHEMA = """{
 }"""
 
 
-def summary_prompt(idea, notes, figures=None):
+def summary_prompt(idea, notes, figures=None, profile=None):
     """Returns (extra_instructions, data). The task and schema go in the system
     instructions and the notes are passed as delimited data: putting the idea brief and
     the summary task in one user message tripped the provider's prompt filter (HTTP 400,
@@ -1124,6 +1164,15 @@ def summary_prompt(idea, notes, figures=None):
         data += '\nFCF check output:\n' + cash
     if forex.eligible(idea):
         task += '\n' + forex.SUMMARY
+    if 'withdrawal_condition' in (figures or {}):
+        inputs, _ = merge_figures({}, figures)
+        preview = metrics.compute(inputs, profile)
+        cases = [row for row in preview['rows'] if row['label'] in metrics.WITHDRAWAL_LABELS]
+        data += f'\nCalculator cases per {metrics.DEFAULT_CAPITAL} in profile currency:\n' + json.dumps(cases)
+        task += ('\nName the withdrawal restriction in one_liner and income.expected_range. '
+                 'Use the calculator cases in income.example and income.reliability (retained, '
+                 'withdrawn with replacement where allowed, one sacrificed month), distinguishing '
+                 'tax funding from growth deposits and writing "unknown" for missing evidence.')
     return task, data
 
 

@@ -7,10 +7,11 @@ jurisdiction = "Australia"
 currency = "AUD"
 risk_tolerance = "conservative — capital preservation first, accept lower income for lower risk"
 goal = "Reliable monthly or quarterly income streams"
-capital = "Not specified (state examples per AUD 100k)"
+capital = "Not specified (state examples per AUD 100k; for a business purchase also state the typical total purchase price and scale figures to it)"
 constraints = [
-  "Prefer liquid strategies that can be exited within a month; fixed-term bank deposits of up to 12 months are acceptable",
-  "Must be implementable by a private investor: directly with an Australian bank (deposits) or through a mainstream broker (e.g. Interactive Brokers)",
+  "Prefer liquid strategies that can be exited within a month; fixed-term bank deposits of up to 12 months are acceptable. Owned businesses are the exception: they are illiquid by nature, so state the realistic time and cost to sell and score that illiquidity honestly",
+  "Financial investments must be implementable by a private investor: directly with an Australian bank (deposits) or through a mainstream broker (e.g. Interactive Brokers). Buying or starting a small business in Australia is also in scope",
+  "Small and semi-passive businesses in Australia are in scope, e.g. self-serve car washes, laundromats, vending and ATM routes, self-storage, EV charging, parking and franchises. For each, report total purchase price or start-up cost, owner hours per week (owner-operated, managed or passive), the cost of a manager, lease length and rent, licences and council approvals, and failure or closure rates. Report net cash yield after all operating costs and a market manager's wage as gross_cash_yield_pct, and treat purchase costs (broker or agent fees, stamp duty, legal and due diligence) as the round-trip cost. Never accept a seller's claimed profit without saying whether it includes the owner's own labour",
   "The investor has an Interactive Brokers account with options trading permission (US and ASX options), so option strategies such as covered calls on dividend shares and cash-secured puts are implementable",
   "European investments are in scope too, with Germany preferred (the investor is German): shares, ETFs, bonds and bank-issued certificates on German and other European exchanges. Withholding tax differs by country and is often above the 15% treaty rate unless reclaimed (e.g. Germany 26.375% reclaimable to 15%, Switzerland 35% reclaimable to 15%, UK 0%); count only the treaty rate as creditable in Australia, note the refund paperwork and EUR/AUD currency risk, and check that a private investor resident in Australia can actually buy the product (e.g. through Interactive Brokers)",
   "Both Australian (ASX) and US-listed investments are in scope. For US holdings, an Australian resident pays 15% US withholding tax on dividends (with a W-8BEN, credited against Australian tax), gets no franking credits, and carries AUD/USD currency risk: compare yields after these",
@@ -42,6 +43,8 @@ venues = [
   { name = "Listed income notes", instruction = "List monthly-paying structured income notes and other listed debt from the latest ASX bond report, then check issuer terms, ranking, collateral, price and turnover. Name notes compared even if none qualify." },
   { name = "Practitioner communities", instruction = "Find recurring income strategies in practitioner discussions and verify claims against primary records." },
   { name = "Contract income", instruction = "Compare small business rental or licensing contracts using published terms and operating costs." },
+  { name = "Businesses for sale (AU)", instruction = "Screen Australian businesses-for-sale listings (e.g. seekbusiness.com.au, businessesforsale.com.au, bsale.com.au, commercialrealestate.com.au) for car washes, laundromats, vending and ATM routes, self-storage and similar semi-passive businesses. Listings are leads, not evidence: verify asking price, claimed net profit (and whether it includes the owner's wage), lease remaining and staffing against industry benchmarks, operator or franchisor disclosures and government data before scoring. Name the listings compared even if none qualify." },
+  { name = "Semi-passive operating businesses", instruction = "Compare the economics of semi-passive Australian businesses (self-serve and automatic car washes, laundromats, vending and ATM routes, self-storage, EV charging, parking, billboard and sign leases, franchises) using industry association data, franchise disclosure documents, ATO small business benchmarks and closure statistics. Show net cash yield after a manager's wage and the realistic owner hours." },
 ]
 min_research_score = 5
 seed_ideas = [
@@ -51,6 +54,8 @@ seed_ideas = [
   "High-dividend US stocks and ETFs held through Interactive Brokers by an Australian resident, e.g. long-record dividend growers, REITs, BDCs and monthly payers, judged after 15% US withholding tax and AUD/USD risk",
   "High-dividend German and European shares and ETFs, e.g. DAX/Euro Stoxx dividend payers, insurers, utilities and dividend ETFs (UCITS) held through Interactive Brokers, judged after withholding tax, refund effort, mostly annual payment dates and EUR/AUD risk",
   "Rules-based trading systems that pay out monthly, e.g. systematic option-premium selling, trend following or mean reversion with a written rule set",
+  "Buying an established self-serve car wash or laundromat in Australia and running it under management for monthly cash flow",
+  "A vending machine or ATM route business in Australia, judged after restocking labour, site commissions and machine depreciation",
 ]
 # Always on the list, researched first and shown at the top: the low-risk reference
 # every other idea has to beat.
@@ -69,6 +74,7 @@ themes = [
   "REITs and infrastructure",
   "rules-based trading systems (systematic option selling, trend following, mean reversion, carry) judged on live or out-of-sample results",
   "structured products and bank capital: reverse convertibles, express/autocallable certificates, AT1 notes",
+  "small and semi-passive businesses in Australia (car washes, laundromats, vending and ATM routes, self-storage, EV charging, franchises), judged on net cash yield after a manager's wage",
 ]
 # Google News RSS searches (last 90 days) feeding discovery and fallback research.
 queries = [
@@ -94,6 +100,10 @@ queries = [
   "systematic trading strategy monthly income live track record",
   "reverse convertible express certificate coupon",
   "best term deposit rates Australia",
+  "car wash business for sale Australia",
+  "laundromat business income Australia",
+  "vending machine business Australia profit",
+  "self storage investment Australia yield",
 ]
 # Optional extra RSS/Atom feeds (https only). Reddit RSS rate-limits automated
 # readers (HTTP 429), so forums are left to the model's web search.

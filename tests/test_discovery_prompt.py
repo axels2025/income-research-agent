@@ -24,5 +24,21 @@ class TestDiscoveryPrompt(unittest.TestCase):
             self.assertIn(phrase, text)
 
 
+
+    def test_stress_screen(self):
+        prompt = research.discovery_prompt(config(), '', [], web=True)
+        self.assertNotIn('documented losses dwarf', prompt)
+        self.assertEqual(prompt.count('more than about 10 years'), 1)
+        for phrase in ('archived exchange', 'no premium', 'never raise them',
+                       'price or NAV excluding distributions', 'Name sources tried'):
+            self.assertIn(phrase, prompt)
+        for prefix in ('Loss -36.8% price Feb-Mar20; +A$1170/yr; 31y; rejected',
+                       'Loss unknown (issuer, ASX checked)'):
+            row, = research.screening_log([dict(name='Fund', market='ASX', outcome='rejected',
+                                                url='https://example.org', reason=prefix + ' extra'*40)])
+            self.assertTrue(row['reason'].startswith(prefix))
+            self.assertEqual(len(row['reason']), 160)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -181,9 +181,9 @@ class Worker:
         if db.execute("SELECT 1 FROM ideas WHERE status='researching'").fetchone():
             return None
         row = db.execute(
-            """SELECT * FROM ideas WHERE status='queued' OR (status='discovered' AND score > 0)
+            """SELECT * FROM ideas WHERE status='queued' OR (status='discovered' AND score > 0 AND score >= ?)
             ORDER BY status='queued' DESC, CASE WHEN status='queued' THEN priority END DESC,
-                     score DESC, id LIMIT 1"""
+                     score DESC, id LIMIT 1""", (self.config["discovery"]["min_exploration_score"],)
         ).fetchone()
         if not row:
             return None

@@ -97,6 +97,10 @@ class VenueTests(unittest.TestCase):
         self.assertIsNone(get_control(self.db, 'exploration_bucket'))
         self.assertFalse(self.db.execute("SELECT 1 FROM events WHERE kind='exploration'").fetchone())
         upsert_idea(self.db, {'title': 'Low', 'score': 2})
+        self.assertIsNone(self.worker.select_next())
+        self.assertIsNone(get_control(self.db, "exploration_bucket"))
+        self.assertEqual(self.db.execute("SELECT status FROM ideas WHERE score=2").fetchone()[0], "discovered")
+        upsert_idea(self.db, {"title": "Eligible", "score": 3})
         self.worker.select_next()
         self.assertTrue(get_control(self.db, 'exploration_bucket'))
 
@@ -105,3 +109,10 @@ class VenueTests(unittest.TestCase):
         upsert_idea(self.db, {'title': 'Owner', 'score': 0}, origin='owner')
         self.worker.select_next()
         self.assertEqual(self.db.execute("SELECT title FROM ideas WHERE status='researching'").fetchone()[0], 'Owner')
+
+    def test_invalid_exploration_floor(self):
+        path = self.root / 'floor.toml'
+        for value in ('true', '-1', '6', 'nan'):
+            path.write_text('[runtime]\nlease_seconds=9000\n[discovery]\nmin_exploration_score=' + value)
+            with self.assertRaisesRegex(ValueError, 'min_exploration_score'):
+                load_settings(path)

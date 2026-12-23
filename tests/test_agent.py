@@ -153,6 +153,8 @@ class TestDiscoveryFloor(Base):
         self.assertEqual(get_idea(self.db, low)['status'], 'discovered')
         self.assertEqual(self.db.execute("SELECT idea_id FROM events WHERE kind='exploration'").fetchall()[0][0], near)
         w.clock = lambda: self.config['runtime']['discovery_hours'] * 3600
+        self.assertIsNone(w.select_next())
+        w.config["discovery"]["min_exploration_score"] = 1
         self.assertEqual(w.select_next(), low)
 
     def test_capital_screen(self):

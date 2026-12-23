@@ -47,7 +47,8 @@ Executive summary + computed key numbers + Markdown report   (1 call)
   model's live web search and asks for up to 8 new ideas, scored for the investor after
   risk. Existing ideas are passed in so they are not repeated.
   Automatic research starts at `discovery.min_research_score` (default 5 out of 10).
-  When none qualify, the highest remaining score gets one logged exploratory
+  When none qualify, the highest remaining score at or above
+  `discovery.min_exploration_score` (default 3) gets one logged exploratory
   slot per discovery interval. Waiting ideas remain available for Research next.
   Owner requests and queued baselines bypass the floor.
 - **Deep research**: each stage is a separate model call that builds on the earlier

@@ -65,6 +65,9 @@ def load_settings(path):
     floor = discovery.setdefault('min_research_score', 5)
     if type(floor) not in (int, float) or not 0 <= floor <= 10:
         raise ValueError('discovery.min_research_score must be a number from 0 to 10')
+    exploration = discovery.setdefault("min_exploration_score", min(3, floor))
+    if type(exploration) not in (int, float) or not 0 <= exploration <= floor:
+        raise ValueError("discovery.min_exploration_score must be between 0 and min_research_score")
     discovery.setdefault('queries', [])
     discovery.setdefault('feeds', [])
     discovery.setdefault('seed_ideas', [])

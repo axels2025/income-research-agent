@@ -63,7 +63,8 @@ SUSPICIOUS_JUMP = 15.0    # a bigger gain is flagged for the reviewer to scrutin
 BENCH_TIMEOUT = 5400
 # Failures worth waiting out and resuming rather than repairing.
 TRANSIENT = re.compile(r'hit your .*limit|usage limit|rate.?limit|overloaded|\b529\b|timed out|'
-                       r'connection (reset|refused|error)|network', re.I)
+                       r'connection (reset|refused|error)|network|quota|out of (credits|extra usage)|'
+                       r'stream disconnected', re.I)
 TRANSIENT_RETRY_MINUTES = 30
 REPAIR_GAP_MINUTES = 15
 SMOKE_SECONDS = 180
@@ -680,13 +681,20 @@ def run_claude(role, prompt, cwd, cycle_dir):
     return text
 
 
+def plan_diagnosis(text):
+    """The diagnosis on the plan's last line, ignoring Markdown emphasis; '' if invalid."""
+    last = re.sub(r'[*`_]', '', text.rstrip().rpartition('\n')[2]).strip()
+    match = re.fullmatch(r'DIAGNOSIS:\s*(AGENT|IMPLEMENTER|SUPERVISOR|TRANSIENT|NONE)\.?', last)
+    return match[1] if match else ''
+
+
 def plan_problem(text, repair=False):
-    body, _, last = text.rstrip().rpartition('\n')
-    match = re.fullmatch(r'DIAGNOSIS: (AGENT|IMPLEMENTER|SUPERVISOR|TRANSIENT|NONE)', last)
-    if not match:
+    body = text.rstrip().rpartition('\n')[0]
+    diagnosis = plan_diagnosis(text)
+    if not diagnosis:
         return 'End with a valid DIAGNOSIS line as specified.'
     required = ['Proposed improvement']
-    if not repair or match[1] not in ('TRANSIENT', 'NONE', 'SUPERVISOR'):
+    if not repair or diagnosis not in ('TRANSIENT', 'NONE', 'SUPERVISOR'):
         required.append('Plan')
     sections = re.split(r'(?m)^# (.+)$', body)
     for heading in required:
@@ -936,7 +944,7 @@ class Supervisor:
                         raise RuntimeError('Invalid planner response after retry. ' + problem)
             update(db, imp, step='critiquing', plan=plan)
             (cycle_dir / 'plan.md').write_text(plan)
-            diagnosis = plan.split()[-1]
+            diagnosis = plan_diagnosis(plan)
             if kind == 'repair' and diagnosis in ('TRANSIENT', 'NONE'):
                 update(db, imp, status='resolved', step='', headline='Health check: nothing to fix',
                        summary=plan[-1500:])
@@ -1045,11 +1053,16 @@ class Supervisor:
         except Exception as exc:  # noqa: BLE001
             message = str(exc)
             already = previous and TRANSIENT.search(previous['error'] or '') and 'timed out' in message
-            if TRANSIENT.search(message) and not already:
+            # A rejected implementation quotes test output, which may mention networks or limits.
+            outage = not isinstance(exc, VerifyError) and TRANSIENT.search(message)
+            if outage and not already:
                 retry = time.time() + TRANSIENT_RETRY_MINUTES * 60
                 update(db, imp, status='resume', error=message[:1000], retry_after=retry)
                 record_event(db, 'improve', f'Cycle {imp} paused ({message[:160]}); resumes at '
                              f'{datetime.fromtimestamp(retry).strftime("%H:%M")}')
+                if USAGE_LIMIT.search(message) and not (previous and USAGE_LIMIT.search(previous['error'] or '')):
+                    telegram(f'Income Desk improver paused: usage limit or no API credit left. Cycle {imp} '
+                             f'retries every {TRANSIENT_RETRY_MINUTES} min.\n{message[:300]}')
                 return
             update(db, imp, status='failed', step='', error=message[:1000])
             record_event(db, 'improve', f'Cycle {imp} failed: {message[:300]}')

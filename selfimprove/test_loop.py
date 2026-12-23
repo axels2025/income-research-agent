@@ -100,6 +100,61 @@ DIAGNOSIS: UNKNOWN"""
         self.assertFalse(row['plan'])
 
 
+class TestOutagesAndRejections(unittest.TestCase):
+    """An outside outage pauses a cycle; a rejected implementation fails it."""
+
+    def run_cycle(self, agent, verify=None, git=lambda *a, **k: ''):
+        from income_agent.state import open_db
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / 'test.db'
+            supervisor = loop.Supervisor.__new__(loop.Supervisor)
+            supervisor.children = loop.Children()
+            if verify:
+                supervisor.verify = verify
+            with patch.multiple(loop, CYCLES=root, WORKTREES=root / 'trees', git=git,
+                                db_connect=lambda: open_db(path), run_agent=agent,
+                                telegram=lambda text: None):
+                try:
+                    supervisor.run_cycle(None, health='ok')
+                except RuntimeError:
+                    pass
+            db = open_db(path)
+            row = db.execute('SELECT * FROM improvements').fetchone()
+            db.close()
+            return row
+
+    def test_exhausted_quota_pauses_instead_of_failing(self):
+        for message in ('Quota exceeded. Check your plan and billing details.',
+                        'You exceeded your current quota, please check your plan',
+                        'insufficient_quota', 'Your workspace is out of credits',
+                        'stream disconnected before completion'):
+            def agent(*args, message=message, **kwargs):
+                raise RuntimeError(f'plan agent (codex) failed: {message}')
+            row = self.run_cycle(agent)
+            self.assertEqual(row['status'], 'resume', message)
+            self.assertTrue(row['retry_after'])
+
+    def test_rejected_implementation_is_never_mistaken_for_an_outage(self):
+        answers = {'plan': PlannerTests.valid, 'critique': 'VERDICT: APPROVE'}
+
+        def verify(*args):
+            raise loop.VerifyError('make test failed: AssertionError: network rate limit, timed out')
+
+        row = self.run_cycle(lambda role, *a, **k: answers.get(role, 'done'), verify)
+        self.assertEqual(row['status'], 'failed')
+
+    def test_decorated_diagnosis_is_accepted_and_understood(self):
+        body = '# Proposed improvement\nFix it\n# Plan\nAdd tests\n'
+        for last in ('**DIAGNOSIS: NONE**', '`DIAGNOSIS: NONE`', 'DIAGNOSIS: **NONE**',
+                     '**DIAGNOSIS:** NONE', 'DIAGNOSIS: NONE.'):
+            self.assertEqual(loop.plan_problem(body + last), '', last)
+        for last in ('DIAGNOSIS: UNKNOWN', 'DIAGNOSIS: AGENT | NONE', 'I think DIAGNOSIS: NONE'):
+            self.assertTrue(loop.plan_problem(body + last), last)
+        row = self.run_cycle(lambda role, *a, **k: body + '**DIAGNOSIS: SUPERVISOR**')
+        self.assertEqual(row['status'], 'needs_attention')
+
+
 class TestLoop(unittest.TestCase):
     def test_porcelain_paths_keep_first_character(self):
         raw = ' M README.md\0 M config/agent.toml\0?? tests/new.py\0R  docs/b.md\0docs/a.md\0'

@@ -200,6 +200,30 @@ class TestDiscoveryFloor(Base):
             self.assertIn(phrase, result)
 
 
+class TestOwnerEconomics(Base):
+    def test_practical_note_windows(self):
+        idea = dict(title='Rent a spare garage', category='other')
+        block = '## Owner economics\nIncremental cash $875.30, after labour $275.30'
+        padding = 'detail ' * 1500
+        for body, visible in [(block + padding, True), (padding + block, False)]:
+            notes = [dict(step='practical', body=body)]
+            task, data = research.summary_prompt(idea, notes)
+            play = research.step_prompt(self.config, idea, 'playbook', notes, '', True)
+            for prompt in (data, play):
+                self.assertEqual(block in prompt, visible)
+            self.assertIn('Reuse the practical', play)
+        practical = research.step_prompt(self.config, idea, 'practical', [], '', True)
+        for phrase in ('first 3,000', 'Never deduct owner time', 'missing inputs',
+                       'incremental cash', 'economic benefit', 'routine plus setup'):
+            self.assertIn(phrase, practical)
+        for phrase in ('never deduct the same hours twice', 'unsupported results unknown',
+                       'Never mix scenarios', 'verdict_reason'):
+            self.assertIn(phrase, task)
+        for prompt in (practical, task):
+            self.assertIn('exclude passive investments', prompt)
+            self.assertIn('after-tax personal assumption', prompt)
+
+
 class TestForex(Base):
     def test_unchanged_prompts(self):
         import hashlib
@@ -213,8 +237,8 @@ class TestForex(Base):
                 parts.extend(research.summary_prompt(idea, []))
             hashes.append(hashlib.sha256(json.dumps(parts).encode()).hexdigest())
         self.assertEqual(hashes, [
-            '3191b2c858e847a346d2d94f6a7064fb543545e2356d357199229175b54236d6',
-            '10cd6f237e1ec3f08f7bc71ca21358d11e7c1177e4a177384686f3fb568677e7'])
+            'c9be94906606b72021878b953af9d5ec782fbf79e6f319c1c791a6f31e3984f4',
+            'b05ff63a290be5c0f019c4ed2e27ea7b495f7807a041e1e32be9eae1180232fd'])
 
     def test_forex_isolation(self):
         from income_agent import forex

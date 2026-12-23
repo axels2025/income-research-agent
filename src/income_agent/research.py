@@ -407,6 +407,28 @@ def step_prompt(config, idea, step_key, prior_notes, digest_text, web):
             'Notes from earlier stages (build on them, do not repeat them):\n'
             + '\n\n'.join(f'## {n["step"]}\n{expiry.prose(idea, n)[:4000]}' for n in prior_notes)
         )
+    if step_key == 'practical':
+        parts.append(
+            'For material owner work in any category, exclude passive investments. Start with '
+            'a compact "Owner economics" block entirely within the first 3,000 characters '
+            'before detailed sections. Use one central scenario. For purchased or manageable '
+            'businesses keep yield after a market manager’s wage. Never deduct owner time '
+            'for hours already covered by that wage. For existing-asset activities show '
+            'recurring cash before unpaid labour. Show annual receipts after utilisation '
+            'less recurring expenses and tax. For year one and ongoing years separately '
+            'show incremental cash versus savings: subtract one-off setup spending only '
+            'when incurred, reflect cited tax treatment (if unknown show a labelled '
+            'non-deductible case), and subtract forgone after-tax interest once on capital '
+            'actually diverted for the relevant duration. Identify rate and capital, '
+            'excluding retained savings. Refundable reserves are not expenses. Divide '
+            'incremental cash by positive unpaid hours (routine plus setup in year one) '
+            'for break-even hourly return. Show economic benefit after subtracting those '
+            'hours times an explicitly labelled illustrative after-tax personal assumption '
+            'per hour. Mark missing inputs and dependent results unknown. Keep imputed '
+            'labour out of gross_cash_yield_pct and metrics_inputs.')
+    elif step_key == 'playbook':
+        parts.append('Reuse the practical Owner economics scenario if present or explicitly '
+                     'explain any change to its assumptions.')
     if web:
         parts.append('Search the web thoroughly for this stage. Prefer primary sources and data.')
     if digest_text:
@@ -1128,6 +1150,15 @@ def summary_prompt(idea, notes, figures=None, profile=None):
         'total_return for losses including income or premiums, unknown if unclear. '
         'Use null for undocumented income changes. Sourced drawdowns are allowed even for '
         'options. Keep illustrative expiry scenarios out of metrics_inputs.')
+    task += (
+        ' For material owner work only (exclude passive investments), copy one practical '
+        'Owner economics scenario into income.example with assumptions, recurring cash, '
+        'year-one and ongoing incremental cash, hourly return and benefit after labour. '
+        'Never mix scenarios or invent a rate: copy the labelled after-tax personal assumption '
+        'from practical only and mark unsupported results unknown. Preserve business yield '
+        'after a market manager’s wage, never deduct the same hours twice, keep imputed '
+        'labour out of gross_cash_yield_pct and metrics_inputs, and explain in verdict_reason '
+        'whether the result after labour warrants the workload and residual risks.')
     def body(n):
         text = expiry.prose(idea, n)
         if n['step'] == 'figures' and key_figures:

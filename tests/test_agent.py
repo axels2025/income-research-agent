@@ -202,6 +202,34 @@ class TestDiscoveryFloor(Base):
             self.assertIn(phrase, result)
 
 
+class TestDecisionFigures(Base):
+    def test_note_windows(self):
+        idea = dict(title='Parkhound parking rental', category='other')
+        block = '## Decision-critical figures\nOccupancy 72.831% on 2026-01-31'
+        for stage, following in [('risks', 'practical'), ('playbook', 'figures')]:
+            notes = [dict(step=stage, body=block + ' detail' * 1500 + 'lost-tail')]
+            task, data = research.summary_prompt(idea, notes)
+            for prompt in (data, research.step_prompt(self.config, idea, following, notes, '', True)):
+                self.assertIn(block, prompt)
+                self.assertNotIn('lost-tail', prompt)
+            self.assertIn('In kill_criteria copy each', task)
+            self.assertIn('current value unknown', task)
+        for phrase in ('Never invent', 'write "unknown"'):
+            self.assertIn(phrase, research.instructions(self.config))
+
+    def test_stage_scope(self):
+        for title, eligible in [('Insurer common shares', True),
+                                ('Bank holding company stock', True),
+                                ('CVCHB insurer hybrid notes', False),
+                                ('CTY investment trust holding insurer shares', False),
+                                ('Parkhound parking rental', False)]:
+            for stage in ('risks', 'playbook'):
+                prompt = research.step_prompt(self.config, dict(title=title), stage, [], '', True)
+                self.assertIn('Decision-critical figures', prompt)
+                self.assertIn('first 3,000', prompt)
+                self.assertEqual('zero-remittance stress' in prompt, eligible)
+
+
 class TestOwnerEconomics(Base):
     def test_practical_note_windows(self):
         idea = dict(title='Rent a spare garage', category='other')
@@ -239,8 +267,8 @@ class TestForex(Base):
                 parts.extend(research.summary_prompt(idea, []))
             hashes.append(hashlib.sha256(json.dumps(parts).encode()).hexdigest())
         self.assertEqual(hashes, [
-            'c9be94906606b72021878b953af9d5ec782fbf79e6f319c1c791a6f31e3984f4',
-            'b05ff63a290be5c0f019c4ed2e27ea7b495f7807a041e1e32be9eae1180232fd'])
+            '9317ab1478e9e18b0ee2f2558286f61d235ab53f4e1278c6ce8a90c6cd186c04',
+            '3fab3eb59dd21f616a438a68a5fda81a0f838165ef328de71c6de317d92cff3f'])
 
     def test_forex_isolation(self):
         from income_agent import forex

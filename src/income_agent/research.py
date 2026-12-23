@@ -396,6 +396,17 @@ def idea_brief(idea):
     return '\n'.join(lines)
 
 
+def _parent_stress_candidate(idea):
+    label = idea['title'] + ' ' + str(idea.get('category', ''))
+    if re.search(r'\b(?:funds?|trusts?|etfs?|bonds?|notes?|hybrids?|preferred|options?|'
+                 r'deposits?|fixed income|credit|rentals?)\b', label, re.I):
+        return False
+    description = label + ' ' + str(idea.get('summary', ''))
+    return (re.search(r'\b(?:insurer|insurance company|bank holding company|bank holdco)\b',
+                      description, re.I)
+            and re.search(r'\b(?:dividends?|shares?|stock|equity)\b', label, re.I))
+
+
 def step_prompt(config, idea, step_key, prior_notes, digest_text, web):
     _, label, task = STEPS[STEP_KEYS.index(step_key)]
     task = task.replace('{jurisdiction}', str(config['profile']['jurisdiction']))
@@ -422,6 +433,25 @@ def step_prompt(config, idea, step_key, prior_notes, digest_text, web):
             'Notes from earlier stages (build on them, do not repeat them):\n'
             + '\n\n'.join(f'## {n["step"]}\n{expiry.prose(idea, n)[:4000]}' for n in prior_notes)
         )
+    if step_key in ('risks', 'playbook'):
+        parts.append(
+            'Open with a compact "Decision-critical figures" block entirely within the first '
+            '3,000 characters. Give the main income sustainability measure (value, date, '
+            'entity, source URL), worst documented loss with period and URL, and every numeric '
+            'exit threshold beside its comparable current reading with date and URL or unknown '
+            'with the missing input. Consider distribution coverage for funds/trusts, interest '
+            'cover and maturities for corporate bonds, parent liquidity for insurers/banks, '
+            'occupancy or break-even use for rentals. Prioritise existing FCF, AFFO and Owner '
+            'economics checks. Reference results without duplicating calculations.')
+        if _parent_stress_candidate(idea):
+            parts.append(
+                'Only for directly held insurer or bank holding company common shares, cite '
+                'dated subsidiary remittances and show parent-only arithmetic labelled '
+                '"zero-remittance stress, not a forecast or cut probability". From unrestricted '
+                'parent liquidity subtract annual parent interest, preferred dividends and debt '
+                'due within 12 months, then annual common dividends. Separate buybacks and '
+                'undrawn facilities. Flag maturity timing and regulatory constraints. Missing '
+                'inputs make dependent results unknown.')
     if step_key == 'practical':
         parts.append(
             'For material owner work in any category, exclude passive investments. Start with '
@@ -1174,6 +1204,11 @@ def summary_prompt(idea, notes, figures=None, profile=None):
         'after a market manager’s wage, never deduct the same hours twice, keep imputed '
         'labour out of gross_cash_yield_pct and metrics_inputs, and explain in verdict_reason '
         'whether the result after labour warrants the workload and residual risks.')
+    task += (
+        ' Use Decision-critical figures from risks and playbook. In kill_criteria copy each '
+        'numeric exit threshold exactly with its current measured value and date from the '
+        'notes or state current value unknown and name the missing input. Never add thresholds '
+        'unsupported by the notes.')
     def body(n):
         text = expiry.prose(idea, n)
         if n['step'] == 'figures' and key_figures:

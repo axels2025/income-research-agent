@@ -1079,6 +1079,8 @@ def markdown_lines(metrics):
                 '| ' + ' | '.join(_cell(c) for c in table['columns']) + ' |',
                 '|' + '---|' * len(table['columns'])]
         out += ['| ' + ' | '.join(_cell(c) for c in row) + ' |' for row in table['rows']]
+        if table.get("note"):
+            out += ["", _cell(table["note"])]
     if metrics.get('assumptions'):
         out += ['', '**Assumptions**'] + [f'- {a}' for a in metrics['assumptions']]
     if metrics.get('warnings'):
@@ -1153,3 +1155,44 @@ def redemption_rows(figures, profile):
         add('Redemption-adjusted advantage, ' + label,
             edge * scale + (delta * factor - fee) / max(years, 1))
     return rows
+
+
+def dividend_table(start, cash):
+    """After-tax dollars on equal capital. Year one precedes any payout change."""
+    if start >= cash:
+        return None
+    low, high = 0., 1.
+    for _ in range(50):
+        mid = (low + high) / 2
+        if sum(start * (1 + mid)**i for i in range(10)) < cash * 10:
+            low = mid
+        else:
+            high = mid
+    parity = f'{high:.1%}' if high < 1 else '100% or more'
+    rows = []
+    for growth in (0, 2, 4, 6, -25):
+        annual = start
+        total = 0.
+        first = recovered = '>30'
+        for year in range(1, 31):
+            if year == 2 or (year > 2 and growth > 0):
+                annual *= 1 + growth / 100
+            total += annual
+            if annual > cash and first == '>30':
+                first = str(year)
+            if total > cash * year and recovered == '>30':
+                recovered = str(year)
+            if year == 10:
+                tenth, gap = annual, total - cash * year
+        rows.append([f'{growth}%' if growth >= 0 else '−25% year 2 then flat',
+                     f'{tenth:,.0f}', f'{gap:+,.0f}', first, recovered])
+    return {
+        'title': f'Hypothetical after-tax income on A$100,000 — year one A${start:,.0f} '
+                 f'vs A${cash:,.0f} cash. Ten-year cumulative parity needs {parity} annual growth.',
+        'columns': ['Growth from year 2', 'Year 10 A$', '10-year gap A$',
+                    'First year above cash', 'First cumulative year above cash'],
+        'rows': rows,
+        'note': 'Undiscounted run-rate income only. Constant cash rate, FX and tax. No reinvestment, '
+                'entry costs or capital gains/losses. At constant yield growth implies a rising price, '
+                'but price falls can erase income. >30 means no crossover within 30 years. '
+                'No verdict upgrade from crossover. Total return and drawdown tests still apply.'}

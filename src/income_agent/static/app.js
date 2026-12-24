@@ -190,6 +190,7 @@ function renderMetrics(root, m) {
   for (const t of Array.isArray(m.tables) ? m.tables : []) {
     root.append(node('h3', t.title, 'sub'));
     root.append(dataTable(t.columns || [], t.rows || []));
+    if (t.note) root.append(node("p", t.note, "muted"));
   }
   if (m.assumptions?.length) {
     const ul = node('ul', undefined, 'muted');

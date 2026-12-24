@@ -1336,6 +1336,13 @@ def summary_prompt(idea, notes, figures=None, profile=None):
                  'material adjusted differences, no relief first. Deduction conditional unless cited '
                  'for this security. Separate optional calls. Never infer executable yields, YTM, '
                  'YTW or forecasts. For missing or superseded inputs write "unknown" and name gaps.')
+    comparison = dividend_comparison(idea, figures, profile) if figures else None
+    if comparison:
+        data += "\nDividend sensitivity from key figures only: " + json.dumps(comparison)
+        task += ("\nKeep dividend sensitivity out of metrics_inputs, expected_range, annualised and "
+                 "stress_scenarios. Mention only in income.reliability in at most one sentence labelled "
+                 "calculated scenario. Annual crossover does not recover prior shortfalls. Never upgrade "
+                 "the verdict on crossover or override total-return and drawdown tests.")
     if 'withdrawal_condition' in (figures or {}):
         inputs, _ = merge_figures({}, figures)
         preview = metrics.compute(inputs, profile)
@@ -1425,6 +1432,10 @@ def parse_summary(text, fallback_sources, profile=None, idea=None, figures=None)
     elif not isinstance(inputs, dict):
         data['metrics_inputs'] = {}
     data['metrics'] = metrics.compute(inputs, profile, data, idea, extra)
+    comparison = dividend_comparison(idea, figures, profile)
+    if comparison:
+        key = "warnings" if isinstance(comparison, str) else "tables"
+        data["metrics"][key].append(comparison)
     if individual_note(idea):
         data['metrics']['rows'].extend(metrics.redemption_rows(figures or {}, profile))
     merged = data['metrics_inputs']
@@ -1483,3 +1494,37 @@ def report_markdown(idea, report, notes):
         out += ['', note['body']]
     out += ['', '_Research output, not personal financial advice._', '']
     return '\n'.join(out)
+
+
+def dividend_comparison(idea, figures, profile):
+    if not idea:
+        return None
+    label = f"{idea.get('title')} {idea.get('category')}".lower().replace('_', ' ')
+    if re.search(r'\b(bonds?|notes?|deposits?|credit|debt|fixed income|options?|covered calls?|'
+                 r'structured|trading|business(?:es)?|hybrids?|loans?)\b', label):
+        return None
+    if not re.search(r'\b(dividends?|equity|equities|stocks?|shares?|investment trusts?|lics?|'
+                     r'reits?|property rents|property trusts?)\b', label):
+        return None
+    inputs, _ = merge_figures({}, figures)
+    prov = inputs.get('_provenance', {})
+    gaps = [name for key, name in [('price', 'price'), (RUN_RATE, 'annual run-rate payout'),
+                                    ('cash_benchmark.rate_pct', 'cash benchmark')]
+            if key not in prov]
+    if not inputs.get('quote_currency') or inputs['quote_currency'] != inputs.get('income_currency'):
+        gaps.append('matching quote and payout currencies')
+    if (profile or {}).get('currency', '').upper() != 'AUD':
+        gaps.append('AUD profile')
+    if gaps:
+        return 'Dividend crossover unknown. Need sourced ' + ', '.join(gaps) + '.'
+    values = metrics.compute(inputs, profile)['values']
+    start = values.get('after_tax_yield_before_costs_pct')
+    cash = values.get('benchmark_after_tax_pct')
+    if not values.get('gross_yield_run_rate_pct') or start is None or not 0 < start <= 100:
+        return 'Dividend crossover unknown. Need valid positive after-tax run-rate income.'
+    if cash is None or not 0 <= cash <= 15:
+        return 'Dividend crossover unknown. Need valid after-tax cash rate and applicable tiers.'
+    table = metrics.dividend_table(start * 1000, cash * 1000)
+    if table and prov['price'].get('tier') == 'indicative':
+        table['title'] += ' Indicative price only.'
+    return table

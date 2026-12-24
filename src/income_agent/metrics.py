@@ -1102,3 +1102,54 @@ def markdown_lines(metrics):
                                   else str(s) for s in value)
             out.append(f'- `{key}`: {_cell(value)}')
     return out
+
+
+def redemption_rows(figures, profile):
+    """Separate historical scenario, never an input to executable yields."""
+    r = figures.get('redemption')
+    if not r:
+        return []
+    cash = figures.get('cash_benchmark') or {}
+    tax = num((profile or {}).get('marginal_tax_rate'))
+    rate = (_blended_rate(cash['tiers'], DEFAULT_CAPITAL) if 'tiers' in cash
+            else cash.get('rate_pct'))
+    basis = f"Illustrative at the {r['price_date']} price, not executable. "
+    if (r['convention'] != 'clean' or not cash.get('url') or not cash.get('as_of')
+            or rate is None or not 0 <= rate <= 100 or tax is None or not 0 <= tax < 1):
+        return [dict(label='Redemption comparison', value='unknown',
+                     basis=basis + 'Requires clean price, sourced dated cash rate and tax rate.')]
+    years = (date.fromisoformat(r['maturity']) - date.fromisoformat(r['price_date'])).days / 365
+    cost = r.get('purchase_cost')
+    fee = cost or 0
+    price = r['purchase_price']
+    count = math.floor((DEFAULT_CAPITAL - fee) / price)
+    if count < 1:
+        return [dict(label='Redemption comparison', value='unknown', basis=basis + 'No whole note fits.')]
+    spent = count * price
+    interest = count * r['annual_coupon'] * (1 - tax)
+    alternative = (spent + fee) * rate / 100 * (1 - tax)
+    edge = interest - alternative
+    delta = count * (r['redemption_amount'] - price)
+    period = 'per year' if years >= 1 else 'total to maturity'
+    basis += (f"{count} × {price:g} clean ({r['price_source']}), invested {spent:,.2f} of "
+              f"{DEFAULT_CAPITAL:,.2f}, residual {DEFAULT_CAPITAL-spent-fee:,.2f} earns cash. "
+              f"Constant coupon {r['annual_coupon']:g} ({r['coupon_date']} {r['coupon_source']}) "
+              f"and cash {rate:g}% ({cash['as_of']} {cash['url']}), tax {tax:.1%}. "
+              f"Annual net interest {interest:,.2f} vs cash {alternative:,.2f}. "
+              f"Repayment {r['redemption_amount']:g} on {r['maturity']} ({r['terms_source']}), "
+              f"{years:.4f} years ACT/365, gross change {delta:,.2f}. "
+              "Ignores accrued interest funding, default and calls. Simple comparison, not YTM. ")
+    basis += ('before unknown purchase costs' if cost is None else
+              f"Purchase cost {fee:.2f} once ({r['cost_source']}), no sale.")
+    rows = []
+
+    def add(label, amount):
+        rows.append(dict(label=label, value=f'{amount:,.2f} {period}', basis=basis))
+
+    scale = min(years, 1)
+    add('After-tax income advantage over cash', edge * scale)
+    for factor, label in ([(1, 'no relief'), (1-tax, 'if deductible at marginal rate')]
+                          if delta < 0 else [(1-tax, 'gain taxed at marginal rate' if delta else 'par')]):
+        add('Redemption-adjusted advantage, ' + label,
+            edge * scale + (delta * factor - fee) / max(years, 1))
+    return rows

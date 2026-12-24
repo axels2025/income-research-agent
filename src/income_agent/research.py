@@ -407,11 +407,33 @@ def _parent_stress_candidate(idea):
             and re.search(r'\b(?:dividends?|shares?|stock|equity)\b', label, re.I))
 
 
+def individual_note(idea):
+    title = (idea or {}).get('title') or ''
+    return bool(re.search(r'\b(?:CVCHB|AYUHE|RAMHA|MA2HA|bond|floating.rate note|senior note|'
+                          r'subordinated note|medium.term note)s?\b', title, re.I)
+                and not re.search(r'\b(?:funds?|ETFs?|ETPs?|perpetual|AT.?1|additional tier 1|'
+                                  r'term deposits?|shares?|FLOT|ILB|GGOV|FALN|MINT|PFXF)\b', title, re.I))
+
+
 def step_prompt(config, idea, step_key, prior_notes, digest_text, web):
     _, label, task = STEPS[STEP_KEYS.index(step_key)]
     task = task.replace('{jurisdiction}', str(config['profile']['jurisdiction']))
     parts = [idea_brief(idea), f'Research date: {date.today().isoformat()}',
              f'Research stage: {label}\n{task}']
+    if individual_note(idea) and step_key == 'practical':
+        parts.append('Within the first 3,000 characters cite dated clean/dirty purchase price, '
+                     'accrued interest, face, annual coupon per note and date, scheduled maturity '
+                     'and repayment, separate optional calls and purchase-only fees. Check revenue '
+                     'treatment of redemption gains and losses (Australian traditional securities '
+                     '26BB/70B where applicable). Claim deductibility only with security-specific evidence.')
+    if individual_note(idea) and step_key == 'figures':
+        parts.append('For one straight bullet repayment in profile currency add optional top-level '
+                     'redemption object with numeric purchase_price, redemption_amount, annual_coupon '
+                     '(per note), convention (clean/dirty/unknown), ISO YYYY-MM-DD price_date, maturity, '
+                     'coupon_date (latest supported annual scenario), HTTPS price_source, terms_source, '
+                     'coupon_source. Include purchase_cost (total entry dollars on 100000, no sale or '
+                     'round trip) with HTTPS cost_source or null if unknown. Historical prices belong '
+                     'only here, never in price. Omit for funds, perpetuals or uncertain repayment.')
     if forex.eligible(idea):
         parts.append(forex.STAGES[step_key])
     if step_key in ('mechanics', 'evidence') and dividend_coverage.eligible(idea):
@@ -712,6 +734,41 @@ def _treatment(item):
         return {k: item[k] for k in ('value', 'source', 'as_of', 'note')}
 
 
+def _redemption(raw):
+    if not isinstance(raw, dict):
+        return None
+    result = {}
+    for key in ('price_date', 'coupon_date', 'maturity'):
+        try:
+            value = date.fromisoformat(str(raw.get(key)))
+        except ValueError:
+            return None
+        result[key] = value.isoformat()
+    if max(result['price_date'], result['coupon_date']) >= result['maturity']:
+        return None
+    if raw.get('convention') not in ('clean', 'dirty', 'unknown'):
+        return None
+    result['convention'] = raw['convention']
+    for key in ('purchase_price', 'redemption_amount', 'annual_coupon', 'purchase_cost'):
+        if key == 'purchase_cost' and raw.get(key) is None:
+            continue
+        n = metrics.num(raw.get(key))
+        if n is None or not 0 <= n <= 1e9 or (key == 'purchase_price' and n < .01):
+            return None
+        result[key] = n
+    for key in ('price_source', 'terms_source', 'coupon_source', 'cost_source'):
+        if key == 'cost_source' and 'purchase_cost' not in result:
+            continue
+        url = _https(raw.get(key))
+        try:
+            if not url or not urlsplit(url).hostname:
+                return None
+        except ValueError:
+            return None
+        result[key] = url
+    return result
+
+
 def _parse_figures(text):
     data = extract_json(str(text or ''))
     fields, warnings = {}, []
@@ -778,6 +835,12 @@ def _parse_figures(text):
              f'sums {t12["count"]:g} declarations but payments_per_year is {payments:g} '
              '(double-counted or missing payout?)')
     out = {'fields': fields}
+    if data.get('redemption') is not None:
+        terms = _redemption(data['redemption'])
+        if terms:
+            out['redemption'] = terms
+        else:
+            warnings.append('Invalid or missing redemption evidence. Comparison unknown.')
     if 'withdrawal_condition' in data:
         out['withdrawal_condition'] = _withdrawal(data['withdrawal_condition'])
         if not out['withdrawal_condition']:
@@ -1245,6 +1308,15 @@ def summary_prompt(idea, notes, figures=None, profile=None):
         data += '\nFCF check output:\n' + cash
     if forex.eligible(idea):
         task += '\n' + forex.SUMMARY
+    if individual_note(idea):
+        data += '\nScheduled redemption cases in profile currency:\n' + json.dumps(
+            metrics.redemption_rows(figures or {}, profile))
+        task += ('\nFor individual dated notes show recurring income and adjusted advantage together '
+                 'in income.example using only these calculator cases, same dated coupon and cash '
+                 'held constant. Preserve historical, cost and term labels. Lead verdict_reason with '
+                 'material adjusted differences, no relief first. Deduction conditional unless cited '
+                 'for this security. Separate optional calls. Never infer executable yields, YTM, '
+                 'YTW or forecasts. For missing or superseded inputs write "unknown" and name gaps.')
     if 'withdrawal_condition' in (figures or {}):
         inputs, _ = merge_figures({}, figures)
         preview = metrics.compute(inputs, profile)
@@ -1334,6 +1406,8 @@ def parse_summary(text, fallback_sources, profile=None, idea=None, figures=None)
     elif not isinstance(inputs, dict):
         data['metrics_inputs'] = {}
     data['metrics'] = metrics.compute(inputs, profile, data, idea, extra)
+    if individual_note(idea):
+        data['metrics']['rows'].extend(metrics.redemption_rows(figures or {}, profile))
     merged = data['metrics_inputs']
     indicative = merged.get('_provenance', {}).get('price', {}).get('tier') == 'indicative'
     headline = data['one_liner']

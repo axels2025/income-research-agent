@@ -198,7 +198,7 @@ class TestDiscoveryFloor(Base):
         self.assertIn('Saver 3.25% p.a. https://bank.example/rates (report completed 1970-01-01', result)
         self.assertIn('Instrument 0', result)
         self.assertIn('credit: 85 found, 3 avoid', result)
-        for phrase in ('8–10', '5–7', '0–4', 'same A$100,000', 'diversification', 'European listings'):
+        for phrase in ('8–10', '5–7', '0–2 for a demonstrated uncompensated shortfall', 'same A$100,000', 'diversification', 'European listings'):
             self.assertIn(phrase, result)
 
 

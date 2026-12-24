@@ -38,11 +38,15 @@ class VenueTests(unittest.TestCase):
             self.assertEqual(self.worker.ask.call_count, index)
             return self.worker.ask.call_args.args[1]
 
-        run(1, screened=[row] * 25)
+        gap = '-A$2394/yr vs cash, no sourced compensation'
+        run(1, screened=[dict(row, name='SCI', reason=gap + ' ' + 'x'*200)] + [row] * 25)
         result = json.loads(self.db.execute('SELECT result FROM tasks').fetchone()[0])
         self.assertEqual(result['venue'], 'Listed income notes')
         self.assertEqual(len(result['screened']), 20)
-        self.assertEqual(run(2).count('Rare Note | No price'), 1)
+        self.assertTrue(result['screened'][0]['reason'].startswith(gap))
+        feedback = run(2)
+        self.assertIn('SCI | ' + gap, feedback)
+        self.assertEqual(feedback.count('Rare Note | No price'), 1)
         self.db.execute("UPDATE tasks SET updated_at=1 WHERE id=1")
         self.db.execute("UPDATE tasks SET result='{}' WHERE id=2")
         self.db.commit()
@@ -56,6 +60,28 @@ class VenueTests(unittest.TestCase):
             self.assertEqual(screening_log(value), [])
         item, = screening_log([row])
         self.assertEqual([len(item[k]) for k in ('name', 'market', 'reason')], [100, 60, 160])
+
+    def test_discovery_selection_from_supplied_scores(self):
+        self.worker.ask.return_value.text = json.dumps({'ideas': [
+            dict(title='SCI', score=2),
+            dict(title='Indexed note', score=3, why_now='Contractual indexation https://example.org/note. When does it reset?')
+        ]})
+        self.worker.discover({})
+        self.assertEqual(dict(self.db.execute('SELECT title,status FROM ideas')),
+                         {'SCI': 'discovered', 'Indexed note': 'researching'})
+
+    def test_shortfall_prompt(self):
+        from income_agent.research import discovery_prompt
+        for web in (True, False):
+            for venue in (None, self.config['discovery']['venues'][0]):
+                prompt = discovery_prompt(self.config, '', [], web, venue=venue)
+                self.assertNotIn('0–4 for inferior economics', prompt)
+                for phrase in ('pre-tax yield hurdle', 'never raises a score', 'switch issuer type',
+                               'number clearing it', 'A$200/year', 'cash rechecked this run',
+                               '0–2 for a demonstrated uncompensated shortfall', 'HTTPS source and researchable question',
+                               'driveway licensing', 'Unknown or incomparable income stays unknown',
+                               'omit from ideas', 'annual dollar gap', 'Only outside the uncompensated shortfall cap'):
+                    self.assertIn(phrase, prompt)
 
     def test_rotation(self):
         venues = self.config['discovery']['venues']

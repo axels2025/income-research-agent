@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 import json
 import re
 
-from income_agent import affo, dividend_coverage, metrics, expiry, forex
+from income_agent import affo, dividend_coverage, metrics, expiry, forex, trust_coverage
 from income_agent.state import clean_sources
 
 STEPS = [
@@ -453,6 +453,11 @@ def step_prompt(config, idea, step_key, prior_notes, digest_text, web):
                      'coupon_source. Include purchase_cost (total entry dollars on 100000, no sale or '
                      'round trip) with HTTPS cost_source or null if unknown. Historical prices belong '
                      'only here, never in price. Omit for funds, perpetuals or uncertain repayment.')
+    if step_key != "figures" and trust_coverage.eligible(idea):
+        if step_key in ("mechanics", "evidence"):
+            parts.append(trust_coverage.FORMAT)
+        else:
+            parts.append(trust_coverage.check(prior_notes) + "\n" + trust_coverage.SUMMARY)
     if forex.eligible(idea):
         parts.append(forex.STAGES[step_key])
     if step_key in ('mechanics', 'evidence') and dividend_coverage.eligible(idea):
@@ -1304,6 +1309,9 @@ def summary_prompt(idea, notes, figures=None, profile=None):
         + '\n\n'.join(f'## Stage: {n["step"]}\n{body(n)}' for n in notes)
         + '\n</research_notes>'
     )
+    if trust_coverage.eligible(idea):
+        task += "\n" + trust_coverage.SUMMARY
+        data += "\n" + trust_coverage.check(notes)
     check = affo.check(notes)
     if check:
         task += (' Distinguish latest from trailing AFFO coverage and disclose the weakest '

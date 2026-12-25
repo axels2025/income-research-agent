@@ -8,6 +8,41 @@ import re
 
 from income_agent import affo, dividend_coverage, metrics, expiry, forex, trust_coverage
 from income_agent.state import clean_sources
+def _funding_check(idea):
+    label = idea['title'] + ' ' + str(idea.get('category', ''))
+    description = label + ' ' + str(idea.get('summary', ''))
+    if individual_note(idea) or re.search(
+            r'\b(?:banks?|insurers?|insurance|options?|forex|fx|offset|deposits?|notes?|'
+            r'hybrids?|preferred|owner.operated|trading system|covered calls?)\b', label, re.I):
+        return ''
+    repo = re.search(r'\b(?:mreits?|mortgage reits?|AGNC|repo.financed)\b', description, re.I)
+    if re.search(r"\b(?:funds?|trusts?|etfs?)\b", label, re.I) and not re.search(r"\b(?:REITs?|BDCs?|UKW)\b", idea["title"], re.I):
+        if not re.search(r'\b(?:geared|leveraged|gearing|borrowings)\b', description, re.I):
+            return ''
+    elif not (repo or dividend_coverage.eligible(idea) or re.search(
+            r'\b(?:reits?|bdcs?|business development company|mlps?|partnerships?|'
+            r'geared (?:listed )?trust|operating company|realty income|ARCC|EPD|UKW)\b', description, re.I)):
+        return ''
+    measure = (
+        'For repo financing show overnight share, weighted average remaining maturity, '
+        'unencumbered cash and securities separately as percentages of repo. Trigger on '
+        'liquidity/repo deterioration versus prior quarter. Keep investment-securities repo, '
+        'Treasury repo and total repo separate. Match date, currency and collateral scope. '
+        '30-day share is context only, never interpolate wider buckets or use original tenor. '
+        'Explain haircut increases, failed rolls and forced sales as collateral falls.'
+        if repo else
+        'Compare debt due within 12 months against unrestricted cash plus committed undrawn '
+        'facilities. Separate facilities with expiry and covenant limits. Include fixed/floating '
+        'split if disclosed. Explain refinancing pressure on distributions.'
+    )
+    return (
+        'Only for directly held leveraged non-bank, non-insurer income issuers, include '
+        'about three funding lines inside that same block. Cite latest issuer filing URL '
+        'and date. ' + measure + ' For missing or mismatched inputs write unknown and name '
+        'the gap. Gross maturities are neither cash losses nor margin calls. Pair an analyst '
+        'monitoring threshold for kill_criteria (no universal safe level) with current reading.')
+
+
 
 STEPS = [
     (
@@ -504,6 +539,8 @@ def step_prompt(config, idea, step_key, prior_notes, digest_text, web):
             'cover and maturities for corporate bonds, parent liquidity for insurers/banks, '
             'occupancy or break-even use for rentals. Prioritise existing FCF, AFFO and Owner '
             'economics checks. Reference results without duplicating calculations.')
+        if funding := _funding_check(idea):
+            parts.append(funding)
         if _parent_stress_candidate(idea):
             parts.append(
                 'Only for directly held insurer or bank holding company common shares, cite '

@@ -1353,3 +1353,42 @@ class TestDashboardPort(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TestFunding(Base):
+    def test_funding_scope(self):
+        for title, summary in [
+                ('AGNC Investment', 'Mortgage REIT funded by repo'),
+                ('Realty Income (O)', 'Monthly net lease REIT dividends'),
+                ('Ares Capital (ARCC)', 'BDC lending to private companies'),
+                ('Enterprise Products Partners (EPD)', 'Pipeline partnership distributions'),
+                ('Greencoat UK Wind (UKW)', 'Geared listed investment trust'),
+                ('Utility common shares', 'Quarterly dividend')]:
+            idea = dict(title=title, summary=summary)
+            for stage in ('risks', 'playbook'):
+                prompt = research.step_prompt(self.config, idea, stage, [], '', True)
+                self.assertIn('three funding lines inside that same block', prompt)
+                self.assertIn('write unknown and name', prompt)
+                phrases = ('overnight share', 'remaining maturity', 'Treasury repo',
+                           'currency and collateral scope', 'never interpolate',
+                           'cash and securities', 'versus prior quarter') if title.startswith('AGNC') else (
+                               'committed undrawn', 'expiry and covenant', 'fixed/floating')
+                for phrase in phrases:
+                    self.assertIn(phrase, prompt)
+        for title in ('MBB mortgage ETF', 'GGOV government bond ETF', 'MMKT cash ETF',
+                      'AYUHE subordinated note', 'Mortgage offset', 'Spacer parking rental',
+                      'SVOL volatility ETF', 'German dividend ETF', 'Bank shares',
+                      'Term deposit', 'Forex options', 'Insurer dividends'):
+            self.assertFalse(research._funding_check(dict(title=title, summary='Monthly income')))
+
+    def test_funding_windows(self):
+        idea = dict(title='AGNC mortgage REIT')
+        block = '## Decision-critical figures\nLiquidity/repo unknown, missing cash breakdown'
+        padding = 'detail ' * 1500
+        for body, visible in [(block + padding, True), (padding + block, False)]:
+            notes = [dict(step='risks', body=body)]
+            task, data = research.summary_prompt(idea, notes)
+            play = research.step_prompt(self.config, idea, 'playbook', notes, '', True)
+            for prompt in (data, play):
+                self.assertEqual(block in prompt, visible)
+            self.assertIn('In kill_criteria copy', task)

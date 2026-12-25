@@ -359,6 +359,20 @@ def discovery_prompt(config, digest_text, existing_titles, web, benchmark=None, 
         "comparable total return supports the payout. Only outside the uncompensated shortfall cap score 3–4 for missing or mixed evidence, subject to stricter "
         "caps above. Require a specific sourced advantage for 5+.",
     ])
+    parts.append(
+        "Across venues, for existing assets, rentals, licensing, contracts and operating businesses, "
+        "start each screened reason with Demand: observed or Demand: contracted (metric, place, period, "
+        "named source and limitations) or Demand unknown "
+        "(sources tried), immediately AFTER any mandatory below-cash dollar gap or finalist Loss prefix. "
+        "Fit both within 160 characters. Put the HTTPS source in url. Prefer signed payment terms or "
+        "audited/regulator utilisation; tender terms show intent only. Next use platform averages with "
+        "population and period. Flag selected subsets including top hosts; never use them as expected "
+        "income or apply platform occupancy to one owner. Advertised earnings, asking prices, listing "
+        "counts and payout schedules prove no demand and cannot justify expected income or higher scores. "
+        "Unknown demand alone allows 3–4 for a specific researchable question subject to existing caps "
+        "and prerequisite penalties. For accepted ideas distinguish owned assets from purchases and "
+        "state capital committed, incremental costs, owner time and after-tax benefit vs forgone interest."
+    )
     parts.append(forex.DISCOVERY)
     if web:
         parts.extend(q for q in d.get('queries', []) if q.lower().startswith('forex '))

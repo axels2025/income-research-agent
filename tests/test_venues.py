@@ -25,6 +25,11 @@ class VenueTests(unittest.TestCase):
         self.worker.web_enabled = lambda: True
         self.worker.ask = Mock(return_value=Mock(text='{"ideas":[]}', used_web=True))
 
+    def test_contract_search(self):
+        venue, = [v for v in self.config['discovery']['venues'] if v['name'] == 'Contract income']
+        for term in ('paying customer', 'council tenders', 'two payer-side', 'access limits', 'licensing'):
+            self.assertIn(term, venue['instruction'])
+
     def test_screening_memory(self):
         from income_agent.state import enqueue, claim
         row = dict(name='Rare Note', market='ASX', outcome='rejected',
@@ -39,12 +44,15 @@ class VenueTests(unittest.TestCase):
             return self.worker.ask.call_args.args[1]
 
         gap = '-A$2394/yr vs cash, no sourced compensation'
-        run(1, screened=[dict(row, name='SCI', reason=gap + ' ' + 'x'*200)] + [row] * 25)
+        demand = gap + ' Demand unknown (council tenders checked)'
+        run(1, screened=[dict(row, name='SCI', reason=demand + ' ' + 'x'*200)] + [row] * 25)
         result = json.loads(self.db.execute('SELECT result FROM tasks').fetchone()[0])
         self.assertEqual(result['venue'], 'Listed income notes')
         self.assertEqual(len(result['screened']), 20)
         self.assertTrue(result['screened'][0]['reason'].startswith(gap))
         feedback = run(2)
+        self.assertEqual(len(result['screened'][0]['reason']), 160)
+        self.assertIn('SCI | ' + demand, feedback)
         self.assertIn('SCI | ' + gap, feedback)
         self.assertEqual(feedback.count('Rare Note | No price'), 1)
         self.db.execute("UPDATE tasks SET updated_at=1 WHERE id=1")

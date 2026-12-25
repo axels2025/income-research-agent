@@ -11,6 +11,13 @@ def config(n=8):
 
 
 class TestDiscoveryPrompt(unittest.TestCase):
+    def test_shared_demand_rule(self):
+        prompt = research.discovery_prompt(config(), '', [], web=True)
+        for term in ('operating businesses', 'Demand unknown', 'HTTPS source in url',
+                     'population and period', 'top hosts', 'Advertised earnings',
+                     'below-cash dollar gap or finalist Loss', 'Unknown demand alone allows 3–4'):
+            self.assertIn(term, prompt)
+
     def test_open_minded_with_reserved_slots(self):
         text = research.discovery_prompt(config(8), '', ['Existing idea'], web=True)
         self.assertIn('starting points, not limits', text)

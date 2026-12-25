@@ -516,7 +516,7 @@ def step_prompt(config, idea, step_key, prior_notes, digest_text, web):
         parts.append(
             'For material owner work in any category, exclude passive investments. Start with '
             'a compact "Owner economics" block entirely within the first 3,000 characters '
-            'before detailed sections. Use one central scenario. For purchased or manageable '
+            'before detailed sections. Use one central scenario per materially distinct region or case. For purchased or manageable '
             'businesses keep yield after a market manager’s wage. Never deduct owner time '
             'for hours already covered by that wage. For existing-asset activities show '
             'recurring cash before unpaid labour. Show annual receipts after utilisation '
@@ -530,7 +530,17 @@ def step_prompt(config, idea, step_key, prior_notes, digest_text, web):
             'for break-even hourly return. Show economic benefit after subtracting those '
             'hours times an explicitly labelled illustrative after-tax personal assumption '
             'per hour. Mark missing inputs and dependent results unknown. Keep imputed '
-            'labour out of gross_cash_yield_pct and metrics_inputs.')
+            'labour out of gross_cash_yield_pct and metrics_inputs. For contracts include '
+            'in this block term length, renewal mechanism, notice periods and exit fee '
+            '(primary source or unknown for each). Use actual payment schedules for '
+            'initial-term, year-one and ongoing results by region or case. Exclude one-off '
+            'incentives from base and recurring figures. Separately show documented '
+            'incentives’ conditional year-one effect with eligibility and tax caveats. '
+            'For each case show cumulative payback separately for incremental cash and '
+            'benefit after labour: first non-negative cumulative year and number of renewals '
+            'or additional terms needed assuming continued participation on unchanged terms. '
+            'If still underwater and ongoing benefit is zero or negative write never, '
+            'if inputs are missing write unknown.')
     elif step_key == 'playbook':
         parts.append('Reuse the practical Owner economics scenario if present or explicitly '
                      'explain any change to its assumptions.')
@@ -1297,14 +1307,22 @@ def summary_prompt(idea, notes, figures=None, profile=None):
         'Use null for undocumented income changes. Sourced drawdowns are allowed even for '
         'options. Keep illustrative expiry scenarios out of metrics_inputs.')
     task += (
-        ' For material owner work only (exclude passive investments), copy one practical '
+        ' For material owner work only (exclude passive investments), copy each material practical '
         'Owner economics scenario into income.example with assumptions, recurring cash, '
         'year-one and ongoing incremental cash, hourly return and benefit after labour. '
         'Never mix scenarios or invent a rate: copy the labelled after-tax personal assumption '
         'from practical only and mark unsupported results unknown. Preserve business yield '
         'after a market manager’s wage, never deduct the same hours twice, keep imputed '
         'labour out of gross_cash_yield_pct and metrics_inputs, and explain in verdict_reason '
-        'whether the result after labour warrants the workload and residual risks.')
+        'whether the result after labour warrants the workload and residual risks. '
+        'For contracts use one compact clause in verdict_reason for year-one versus ongoing '
+        'benefit and cash versus after-labour payback year and renewal count by region or case. '
+        'Qualify any pilot accordingly. Explain an illustrative time-only loss without calling '
+        'it a cash loss or automatically downgrading. Put workings, initial-term result, '
+        'term alongside exit rights and separate conditional year-one incentive effect '
+        '(eligibility and tax caveats, excluded from base and recurring income) in income.example. '
+        'Recovery assumes continued participation and unchanged provider terms. '
+        'Do not infer lock-in from term length alone.')
     task += (
         ' Use Decision-critical figures from risks and playbook. In kill_criteria copy each '
         'numeric exit threshold exactly with its current measured value and date from the '

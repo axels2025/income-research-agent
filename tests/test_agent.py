@@ -233,7 +233,7 @@ class TestDecisionFigures(Base):
 class TestOwnerEconomics(Base):
     def test_practical_note_windows(self):
         idea = dict(title='Rent a spare garage', category='other')
-        block = '## Owner economics\nIncremental cash $875.30, after labour $275.30'
+        block = '## Owner economics\nIncremental cash $875.30, after labour $275.30\nTerm 12 months, automatic renewal\nPayback year 3'
         padding = 'detail ' * 1500
         for body, visible in [(block + padding, True), (padding + block, False)]:
             notes = [dict(step='practical', body=body)]
@@ -244,10 +244,17 @@ class TestOwnerEconomics(Base):
             self.assertIn('Reuse the practical', play)
         practical = research.step_prompt(self.config, idea, 'practical', [], '', True)
         for phrase in ('first 3,000', 'Never deduct owner time', 'missing inputs',
-                       'incremental cash', 'economic benefit', 'routine plus setup'):
+                       'incremental cash', 'economic benefit', 'routine plus setup',
+                       'renewal mechanism, notice periods and exit fee', 'primary source or unknown',
+                       'first non-negative cumulative year', 'number of renewals',
+                       'zero or negative write never', 'inputs are missing write unknown',
+                       'Exclude one-off incentives', 'ongoing results by region'):
             self.assertIn(phrase, practical)
         for phrase in ('never deduct the same hours twice', 'unsupported results unknown',
-                       'Never mix scenarios', 'verdict_reason'):
+                       'Never mix scenarios', 'verdict_reason', 'one compact clause',
+                       'cash versus after-labour payback year', 'renewal count by region',
+                       'time-only loss', 'term alongside exit rights', 'unchanged provider terms',
+                       'conditional year-one incentive effect'):
             self.assertIn(phrase, task)
         for prompt in (practical, task):
             self.assertIn('exclude passive investments', prompt)
@@ -267,8 +274,8 @@ class TestForex(Base):
                 parts.extend(research.summary_prompt(idea, []))
             hashes.append(hashlib.sha256(json.dumps(parts).encode()).hexdigest())
         self.assertEqual(hashes, [
-            '9317ab1478e9e18b0ee2f2558286f61d235ab53f4e1278c6ce8a90c6cd186c04',
-            '3fab3eb59dd21f616a438a68a5fda81a0f838165ef328de71c6de317d92cff3f'])
+            '048be8bd334f602d86d16cb6fdc7ff7709472c38370c64373b39f812ee726f53',
+            '363a47b09e7cec05ca99c5236c5f792d1463cf204ca2e3cdf1801d787e293bb1'])
 
     def test_forex_isolation(self):
         from income_agent import forex

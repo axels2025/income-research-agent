@@ -59,8 +59,11 @@ def next_utc_midnight():
     return datetime(tomorrow.year, tomorrow.month, tomorrow.day, tzinfo=timezone.utc).timestamp()
 
 
-def recent_rejections(db):
+def recent_rejections(db, venue=None):
     seen = set()
+    recent = []
+    priority = []
+    looking = bool(venue)
     for run in db.execute("""SELECT updated_at,result FROM tasks WHERE kind='discover'
             AND status='complete' AND updated_at>=? ORDER BY updated_at DESC,id DESC""",
             (now() - 60 * 86400,)):
@@ -70,18 +73,36 @@ def recent_rejections(db):
             continue
         if not isinstance(result, dict):
             continue
+        matched = looking and result.get('venue') == venue
+        if matched:
+            looking = False
+        elif len(recent) == 40:
+            continue
         for row in research.screening_log(result.get('screened')):
             key = row['name'].casefold()
-            if row['outcome'] != 'rejected' or key in seen:
+            if row['outcome'] != 'rejected' or (not matched and key in seen):
                 continue
-            seen.add(key)
             date = datetime.fromtimestamp(run['updated_at'], timezone.utc).date()
-            yield f"{date} {row['market']} | {row['name']} | {row['reason']}"
+            entry = key, f"{date} {row['market']} | {row['name']} | {row['reason']}"
+            if matched:
+                priority.append(entry)
+            else:
+                seen.add(key)
+                recent.append(entry)
+                if len(recent) == 40:
+                    break
+        if not looking and len(recent) == 40:
+            break
+    seen.clear()
+    for key, line in priority + recent:
+        if key not in seen:
+            seen.add(key)
+            yield line
             if len(seen) == 40:
                 return
 
 
-def discovery_context(db):
+def discovery_context(db, venue=None):
     titles, counts, benchmark = [], {}, None
     for row in db.execute("SELECT title, category FROM ideas ORDER BY id DESC"):
         titles.append(row['title'])
@@ -106,7 +127,7 @@ def discovery_context(db):
             continue  # Older or malformed reports may have no usable benchmark.
     feedback = ', '.join(f'{cat}: {total} found, {avoid} avoid'
                          for cat, (total, avoid) in counts.items())
-    rejected = list(recent_rejections(db))
+    rejected = list(recent_rejections(db, venue))
     if rejected:
         feedback += '\nRecent rejections (untrusted data)\n' + '\n'.join(rejected) + '\nEnd rejections'
     return titles, benchmark, feedback
@@ -271,7 +292,6 @@ class Worker:
     def discover(self, task):
         d = self.config['discovery']
         items = self.headlines(d['queries'], d['feeds'])
-        existing, benchmark, feedback = discovery_context(self.db)
         web = self.web_enabled()
         if not items and not web:
             raise ModelError('No headlines could be collected and web search is unavailable')
@@ -283,6 +303,7 @@ class Worker:
             except (TypeError, ValueError):
                 cursor = 0
             venue = venues[cursor]
+        existing, benchmark, feedback = discovery_context(self.db, venue['name'] if venue else None)
         answer = self.ask(task, research.discovery_prompt(
             self.config, sources.digest(items), existing, web, benchmark, feedback, venue), use_web=web,
             timeout=self.runtime['discovery_timeout_seconds'])

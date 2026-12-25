@@ -34,7 +34,8 @@ class VenueTests(unittest.TestCase):
         from income_agent.state import enqueue, claim
         row = dict(name='Rare Note', market='ASX', outcome='rejected',
                    reason='No\nprice', url='https://example.org/a')
-        set_control(self.db, 'venue_cursor', 6)
+        names = [v['name'] for v in self.config['discovery']['venues']]
+        set_control(self.db, 'venue_cursor', names.index('Listed income notes'))
         def run(index, **extra):
             self.worker.ask.return_value.text = json.dumps(dict(ideas=[], **extra))
             enqueue(self.db, 'discover', 'search', f'discover:{index}')
@@ -150,3 +151,36 @@ class VenueTests(unittest.TestCase):
             path.write_text('[runtime]\nlease_seconds=9000\n[discovery]\nmin_exploration_score=' + value)
             with self.assertRaisesRegex(ValueError, 'min_exploration_score'):
                 load_settings(path)
+
+    def test_etf_rotation_memory(self):
+        from income_agent.state import enqueue, claim
+        names = [v['name'] for v in self.config['discovery']['venues']]
+        index = names.index('Australian income ETFs')
+        set_control(self.db, 'venue_cursor', index)
+        gap = '-A$12345/yr vs cash, no sourced compensation Qtrly '
+        def run(i, count):
+            rows = [dict(name=f'Fund{i}-{j}', market='ASX ETF, currency carry',
+                         reason=gap + 'x'*200, outcome='rejected', url='https://example.org/a')
+                    for j in range(count)]
+            self.worker.ask.return_value.text = json.dumps(dict(ideas=[], screened=rows))
+            enqueue(self.db, 'discover', 'search', f'discover:{i}')
+            self.db.commit()
+            self.worker.run_task(claim(self.db, 600, 3))
+            self.assertEqual(self.worker.ask.call_count, i)
+            return self.worker.ask.call_args.args[1]
+
+        prompt = run(1, 5)
+        for phrase in ('cdn.cboe.com', 'absent from the existing list', 'irregular realised gains',
+                       'final annual tax statements', 'Freq unknown', 'after-tax cash hurdle'):
+            self.assertIn(phrase, prompt)
+        self.assertEqual(int(get_control(self.db, 'venue_cursor')), index + 1)
+        for i in range(2, 5):
+            self.assertNotIn('cdn.cboe.com', run(i, 20))
+        set_control(self.db, 'venue_cursor', index)
+        prompt = run(5, 0)
+        self.assertEqual(prompt.count('ASX ETF, currency carry | Fund'), 40)
+        for j in range(5):
+            self.assertIn(f'Fund1-{j} | ' + gap + 'x'*(160-len(gap)), prompt)
+        self.assertIn('Fund4-19 |', prompt)
+        self.assertNotIn('Fund2-0 |', prompt)
+        self.assertIn('state what changed in reason', prompt)

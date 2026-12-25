@@ -287,6 +287,7 @@ def discovery_prompt(config, digest_text, existing_titles, web, benchmark=None, 
     if venue:
         parts.append(
             f"Search assignment — {venue['name']}. {venue['instruction']} "
+            "Before detailed checks confirm monthly or quarterly payments from issuer or exchange records, otherwise record frequency as unknown if unverified. "
             "Use only available evidence. Aim for about half the ideas here, leaving the rest open. "
             "These targets can overlap with reserved slots. Return fewer ideas before filling any quota. "
             "Compare several candidates on after-tax income versus cash, costs, liquidity and main loss risk. "

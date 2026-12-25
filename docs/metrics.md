@@ -330,3 +330,12 @@ payout or cut even when both trail cash. Equal yields show both rows without
 a divergence warning. Trailing payments may include exceptional amounts and
 the latest regular payment may change. Neither is a forecast. Run-rate still
 takes precedence for break-evens, stress tests and interest-rate sensitivity.
+
+### Credit verticals
+
+Matched bull put and bear call spreads use gross credit per unit or in aggregate
+and a separate aggregate cost through expiry. Unknown costs produce gross results
+only. Covered calls, collars and cash-secured puts retain signed net premiums.
+The vertical table uses settlement levels, including a rounded interior stress
+level for widths over two units. Its limits assume intact legs and constant
+fees. These scenarios supply no expected income or probability of profit.

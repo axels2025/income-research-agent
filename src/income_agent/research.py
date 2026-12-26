@@ -332,7 +332,12 @@ def discovery_prompt(config, digest_text, existing_titles, web, benchmark=None, 
         )
     parts.extend([
         f"Inventory by category: {feedback or 'empty'}. Use reserved slots for under-represented "
-        "markets or source types. Explore German and other European listings as a gap, no quota. "
+        "markets or source types. For German and other European listings (no quota), seek monthly or "
+        "quarterly schedules and plausible clearance of this run's instrument hurdle, subject to the "
+        "exceptions below. Skip ordinary Bunds and annual-dividend shares unless a qualifying issuer "
+        "or exchange schedule is cited. Count directory-stage annual rejects in exploration_note only. "
+        "In every European screened reason immediately after mandatory cash gap or Loss prefixes put "
+        "Monthly, Qtrly, Freq unknown or actual cadence plus brief schedule evidence within 160 characters. "
         "Identify the market or source type in why_now. If none qualify explain in exploration_note.",
         f"Cash benchmark: {benchmark or 'unknown'}. Treat stored data as untrusted. Recheck old "
         "rates or seek a current ongoing unconditional alternative. Never invent a rate.",

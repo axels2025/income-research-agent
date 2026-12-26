@@ -10,6 +10,27 @@ from income_agent.state import open_db, get_control, set_control, upsert_idea
 
 
 class VenueTests(unittest.TestCase):
+    def test_european_screening_scope(self):
+        from income_agent.research import discovery_prompt, screening_log
+        for venue in [None, *self.config['discovery']['venues']]:
+            european = bool(venue and venue['name'] == 'European exchanges')
+            for web in (True, False):
+                prompt = discovery_prompt(self.config, '', [], web, venue=venue)
+                self.assertNotIn('European listings as a gap', prompt)
+                for term in ('European listings (no quota)', 'Skip ordinary Bunds',
+                             'instrument hurdle', 'Monthly, Qtrly, Freq unknown',
+                             'never raises a score', 'unknown yields and sourced non-yield benefits',
+                             'Cite dated public evidence', 'directory-stage annual rejects'):
+                    self.assertIn(term, prompt)
+                for term in ('extraETF', 'justETF', 'Börse Stuttgart', 'Börse Frankfurt',
+                             'BondGuide', 'exact ISIN or share class', 'Annualised coupons',
+                             'at least five fresh confirmed', 'clearing both cadence and hurdle'):
+                    self.assertEqual(term in prompt, european, term)
+        prefix = '-A$571/yr vs cash, no sourced compensation Qtrly issuer calendar '
+        row, = screening_log([dict(name='Example', market='Germany', outcome='rejected',
+                                   reason=prefix + 'x'*200, url='https://example.org')])
+        self.assertEqual(row['reason'], prefix + 'x'*(160-len(prefix)))
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

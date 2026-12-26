@@ -484,11 +484,44 @@ def individual_note(idea):
                                   r'term deposits?|shares?|FLOT|ILB|GGOV|FALN|MINT|PFXF)\b', title, re.I))
 
 
+def _price_barrier(idea):
+    text = ' '.join(idea.get(k) or '' for k in ('title', 'summary'))
+    return not re.search(r'\b(?:AT[- ]?1|additional tier 1)\b', text, re.I) and bool(
+        re.search(r'\b(?:auto[- ]?callables?|express[- ]certificates?|reverse[- ]convertibles?|'
+                  r'aktienanleihen?|bonus[- ]certificates?|barrier[- ]notes?|contingent[- ]coupons?)\b',
+                  text, re.I))
+
+
 def step_prompt(config, idea, step_key, prior_notes, digest_text, web):
     _, label, task = STEPS[STEP_KEYS.index(step_key)]
     task = task.replace('{jurisdiction}', str(config['profile']['jurisdiction']))
     parts = [idea_brief(idea), f'Research date: {date.today().isoformat()}',
              f'Research stage: {label}\n{task}']
+    if _price_barrier(idea):
+        if step_key == 'mechanics':
+            parts.append(
+                'For price barriers cite dated inputs within the first 3,000 characters from '
+                'issuer terms and holdings: contract weights, face and purchase price, actual '
+                'references, start dates, initial and current levels, separate coupon, principal '
+                'and autocall thresholds, observation rules and dates, memory and payoff terms.')
+        elif step_key == 'risks':
+            parts.append(
+                'Inside Decision-critical figures within the first 3,000 characters include one '
+                'compact "Barrier cushion" block. Cite dated fixed downside cushions 100*(1-B/S)% '
+                '(absolute barrier B, current S>0), flag at/below, show each worst-of leg and '
+                'minimum. Continuous/daily knock-in: check lowest monitored level since start '
+                'even after recovery (breach may persist) or write "breach status unknown". '
+                'Below maturity-only barrier today is not yet a loss. Give next coupon observation '
+                'date and memory recovery or loss. Shock actual contractual references together '
+                'down 5%, 10%, 20% (including decrement or volatility-targeted indices, no broad '
+                'index translation without citation). Respect observation and call rules. Separate '
+                'coupon and principal impacts per shock. For single products show contractual '
+                'maturity payoff vs initial level (% face) and gain/loss vs today’s purchase price, '
+                'not forecasts or current values. For pools give weights, denominator and coverage, '
+                'never extrapolate a sample or infer NAV losses. Missing contract data: write '
+                '"cushion unknown", name missing inputs, skip unsupported stresses and cite any '
+                'dated issuer aggregate with scope. Even 0% below among near-maturity instruments '
+                'covers only near-maturity instruments.')
     if individual_note(idea) and step_key == 'practical':
         parts.append('Within the first 3,000 characters cite dated clean/dirty purchase price, '
                      'accrued interest, face, annual coupon per note and date, scheduled maturity '
@@ -1366,6 +1399,12 @@ def summary_prompt(idea, notes, figures=None, profile=None):
         'numeric exit threshold exactly with its current measured value and date from the '
         'notes or state current value unknown and name the missing input. Never add thresholds '
         'unsupported by the notes.')
+    if _price_barrier(idea):
+        task += (' In one sentence in income.reliability or risk_summary repeat the nearest '
+                 'dated Barrier cushion or named missing input from risks and payment implications, '
+                 'preserving scope. Add a barrier kill criterion only if supported by notes. '
+                 'Exclude hypothetical shocks from metrics_inputs, stress_scenarios (sourced '
+                 'historical losses only), expected_range and annualised.')
     def body(n):
         text = expiry.prose(idea, n)
         if n['step'] == 'figures' and key_figures:

@@ -152,7 +152,12 @@ STEPS = [
         'including a declared payout whose ex-date has passed but which is not paid yet. Put '
         'every counted declaration in "note" as ex-date and amount, set "count" to the number '
         'of declarations summed, and check that count equals payments_per_year (no 13th '
-        'month, no missing quarter).\n'
+        'month, no missing quarter). For confirmed skips keep the actual smaller count and '
+        'total only with an HTTPS issuer or exchange source covering the full trailing year '
+        'through as_of (research date). Include history_type ("issuer" or "exchange"), '
+        'coverage_start (YYYY-MM-DD), payments ([[ex-date YYYY-MM-DD, amount], ...]) and '
+        'skipped_months (YYYY-MM of each missed scheduled ex-date) inside the trailing object. '
+        'For incomplete history explain missing evidence in discrepancies.\n'
         '- income_per_unit_run_rate_annual: latest regular payout x payments per year, '
         'excluding one-off, special or year-end top-up payouts (name them in "note").\n'
         'Distribution exception: search issuer and exchange (including ASX) announcements '
@@ -907,6 +912,50 @@ def _redemption(raw):
     return result
 
 
+def _skip_history(raw, item, frequency):
+    count = item['count']
+    records, skipped = raw.get('payments'), raw.get('skipped_months')
+    if not (frequency in (4, 12) and 0 < count < frequency
+            and raw.get('history_type') in ('issuer', 'exchange')
+            and isinstance(records, list) and len(records) == count
+            and isinstance(skipped, list) and len(skipped) == frequency - count):
+        return None
+    try:
+        if not urlsplit(item['source']).hostname:
+            return None
+        end = date.fromisoformat(item['as_of'])
+        start = date.fromisoformat(raw.get('coverage_start'))
+        if (start.year + 1, start.month, start.day) > (end.year, end.month, end.day):
+            return None
+        months = set()
+        total = Decimal(0)
+        for record in records:
+            if not isinstance(record, list) or len(record) != 2:
+                return None
+            stamp, amount = record
+            day = date.fromisoformat(stamp)
+            if (stamp != day.isoformat() or day > end or
+                    (day.year + 1, day.month, day.day) <= (end.year, end.month, end.day)
+                    or not isinstance(amount, (float, int)) or not metrics.num(amount)
+                    or amount <= 0):
+                return None
+            months.add(stamp[:7])
+            total += Decimal(str(float(amount)))
+        for month in skipped:
+            day = date.fromisoformat(month + '-01')
+            if not 0 <= (end.year - day.year) * 12 + end.month - day.month < 12:
+                return None
+            months.add(month)
+        if frequency == 4 and len({(int(month[-2:]) - 1) // 3 for month in months}) != 4:
+            return None
+        if len(months) != frequency or abs(total - Decimal(str(item['value']))) > Decimal('1e-10'):
+            return None
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return dict(schedule=frequency, payments=records, skipped_months=skipped,
+                coverage_start=start.isoformat(), history_type=raw['history_type'])
+
+
 def _parse_figures(text):
     data = extract_json(str(text or ''))
     fields, warnings = {}, []
@@ -969,9 +1018,12 @@ def _parse_figures(text):
     t12 = fields.get('income_per_unit_trailing_12m')
     payments = fields.get('payments_per_year', {}).get('value')
     if t12 and t12.get('count') is not None and payments and t12['count'] != payments:
-        drop('income_per_unit_trailing_12m',
-             f'sums {t12["count"]:g} declarations but payments_per_year is {payments:g} '
-             '(double-counted or missing payout?)')
+        evidence = None if fallback else _skip_history(data[TRAILING], t12, payments)
+        if evidence:
+            t12['skip_history'] = evidence
+        else:
+            drop(TRAILING, f'sums {t12["count"]:g} declarations but payments_per_year is {payments:g} '
+                 '(need full-year issuer or exchange history, matching dated amounts and skipped months)')
     out = {'fields': fields}
     if data.get('redemption') is not None:
         terms = _redemption(data['redemption'])
@@ -1143,6 +1195,8 @@ def merge_figures(inputs, figures):
                      'note': item.get('note', '')[:300]}
         if key == 'income_per_unit_trailing_12m' and 'count' in item:
             prov[key]['count'] = item['count']
+            if 'skip_history' in item:
+                prov[key]['skip_history'] = item['skip_history']
 
     # Currency metadata belongs to the selected figures, never to a conflicting
     # summary replacement. A summary alone cannot establish an FX observation.
@@ -1331,7 +1385,8 @@ def summary_prompt(idea, notes, figures=None, profile=None):
         'calculator flags diverging or opposite income bases (gross gap at least 15% of the '
         'lower yield or only one beats cash after tax and costs), verdict_reason must state '
         'both after-tax figures and which basis the verdict relies on. Explain exceptional '
-        'payments where evidenced. Neither basis is a forecast.\n'
+        'payments where evidenced. Neither basis is a forecast. Explain confirmed skips and '
+        'distinguish actual varying payments from constant latest-payment equivalents.\n'
         'Rules for metrics_inputs: copy numbers from the notes; use null when a number is '
         'unknown and never estimate; percentages are percentage points (5.5 means 5.5%); '
         'per-unit amounts are in dollars, not cents. Choose ONE ongoing, unconditional cash '

@@ -692,7 +692,19 @@ def _compute(inputs, profile, report, idea, warnings):
             and payments.is_integer() and isinstance(provenance, dict)
             and 'price' in provenance and 'income_per_unit_run_rate_annual' in provenance
             and isinstance(history := provenance.get('income_per_unit_trailing_12m'), dict)
-            and history.get('count') == payments):
+            and (history.get('count') == payments or
+                 (isinstance(history.get('skip_history'), dict)
+                  and history['skip_history'].get('schedule') == payments))):
+        skipped = history.get('count') != payments
+        if skipped:
+            for row in rows:
+                if row['label'].startswith(('Gross cash yield (run', 'Gross cash yield used',
+                                            'Net yield', 'Yield after tax', 'Excess over cash',
+                                            'Price fall', 'Break-even', 'Approximate rate rise',
+                                            'Cash income per')):
+                    row['basis'] += ', assumes every scheduled payment is made'
+            warnings.append(f"{history['count']:g} of {payments:g} scheduled payments made "
+                            "(ex-date basis). Actual amounts may vary.")
         columns = ['Basis', 'Gross %', 'After tax after costs %',
                    f'Annual net on {_money(capital, cur)}']
         if bench_rate is not None:
@@ -716,6 +728,18 @@ def _compute(inputs, profile, report, idea, warnings):
                        'columns': columns, 'rows': comparison})
         if len(winners) == 1:
             warnings.append(f'Only the {winners[0].lower()} beats cash after tax and costs.')
+        if (skipped or len(winners) == 1) and bench_rate is not None and not short_option and not avoided:
+            # The last comparison row is the run-rate, including refundable credits.
+            contribution = (net + cost_drag) / payments
+            if contribution > 0:
+                ratio = (v['benchmark_after_tax_pct'] + cost_drag) / contribution
+                if math.isfinite(ratio):
+                    required = max(0, math.floor(ratio + 1e-10) + 1)
+                    qualifier = ' before unknown trading costs' if unknown_cost else ''
+                    limit = ' Exceeds the schedule at this size.' if required > payments else ''
+                    warnings.append(f'{required} latest-sized payments required to beat cash '
+                                    f'after tax{qualifier} ({payments:g} scheduled). '
+                                    f'Constant payment sensitivity, not a forecast.{limit}')
         # Same price, so compare amounts directly to avoid division by zero.
         if trailing != run_rate and max(trailing, run_rate) >= min(trailing, run_rate) * (1 + INCOME_DIVERGENCE):
             reason = ('the latest payout may be unusually high' if run_rate > trailing else

@@ -272,10 +272,12 @@ class TestForex(Base):
                 parts = [research.step_prompt(self.config, idea, key, [], '', True)
                          for key in research.STEP_KEYS]
                 parts.extend(research.summary_prompt(idea, []))
+            self.assertIn("skipped_months", str(parts))
+            self.assertIn("constant latest-payment equivalents", str(parts))
             hashes.append(hashlib.sha256(json.dumps(parts).encode()).hexdigest())
         self.assertEqual(hashes, [
-            '048be8bd334f602d86d16cb6fdc7ff7709472c38370c64373b39f812ee726f53',
-            '363a47b09e7cec05ca99c5236c5f792d1463cf204ca2e3cdf1801d787e293bb1'])
+            '2e9c5fb1eb0c1cdf6021c7ea053178c8a41c62d68643967eb12870ac80fd036a',
+            '58aa810af1d2ccd0ec550382d3f6568d1d9695c04d19afde715787c3fbc5e044'])
 
     def test_forex_isolation(self):
         from income_agent import forex
@@ -1035,6 +1037,45 @@ class TestFigures(unittest.TestCase):
         self.assertIn('cents instead of dollars', joined)
         self.assertIn('policy_rate_pct = 0.0485 looks like a fraction', joined)
         self.assertIn('cash_benchmark.rate_pct = 0.045 looks like a fraction', joined)
+
+    def test_confirmed_skips(self):
+        meta = dict(source='https://issuer.example/history', as_of='2026-12-31')
+        records = [[f'2026-{i:02}-10', .128] for i in range(1, 10)] + [['2026-12-10', .1305]]
+        history = dict(meta, value=1.2825, count=10, history_type='issuer',
+                       coverage_start='2025-12-31', payments=records,
+                       skipped_months=['2026-10', '2026-11'])
+
+        def calculate(raw, frequency=12, annual=1.55):
+            note = figures_text(quote_currency='USD', income_currency='USD', price=dict(meta, value=25.35), round_trip_cost_pct=None,
+                                payments_per_year=dict(meta, value=frequency),
+                                income_per_unit_trailing_12m=raw,
+                                income_per_unit_run_rate_annual=dict(meta, value=annual),
+                                cash_benchmark=dict(FIGURES['cash_benchmark'], rate_pct=5.5))
+            inputs, _ = research.merge_figures({}, research.parse_figures(note))
+            return research.metrics.compute(inputs, {'marginal_tax_rate': .32})
+
+        result = calculate(history)
+        for key, expected in [('after_tax_yield_trailing_pct', 3.44),
+                              ('excess_after_tax_trailing_pp', -.30),
+                              ('after_tax_yield_run_rate_pct', 4.16),
+                              ('excess_after_tax_run_rate_pp', .42)]:
+            self.assertAlmostEqual(result['values'][key], expected, places=2)
+        for phrase in ('10 of 12', '11 latest-sized', 'Income bases diverge',
+                       'Only the annualised run-rate beats cash', 'before unknown trading costs',
+                       'assumes every scheduled payment'):
+            self.assertIn(phrase, str(result))
+        for change in [dict(count=13), dict(value=1), dict(skipped_months=[]),
+                       dict(coverage_start='2026-02-01'), dict(payments=records[1:] + [records[1]]),
+                       dict(payments=records[1:] + [['2025-12-31', .128]])]:
+            self.assertNotIn('after_tax_yield_trailing_pct', calculate(dict(history, **change))['values'])
+        quarterly = dict(history, count=3, payments=records[:9:3], value=.384,
+                         skipped_months=['2026-10'])
+        result = calculate(quarterly, 4, 25.35 * .055)
+        self.assertIn('3 of 4', str(result))
+        self.assertIn('5 latest-sized', str(result))
+        self.assertIn('Exceeds the schedule', str(result))
+        self.assertIn('11 latest-sized', str(calculate(history, 12, 25.35 * .055 * 1.2)))
+        self.assertNotIn('latest-sized', str(calculate(dict(meta, count=12, value=1.55))))
 
     def test_trailing_count_must_match_frequency(self):
         t12 = dict(FIGURES['income_per_unit_trailing_12m'], count=13)

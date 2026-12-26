@@ -45,6 +45,9 @@ def load_settings(path):
     profile.setdefault('constraints', [])
     profile.setdefault('marginal_tax_rate', 0.32)
     profile.setdefault('tax_rates_for_sensitivity', [0.0, 0.32, 0.47])
+    assets = profile.setdefault('owned_assets', [])
+    if not isinstance(assets, list) or any(not isinstance(a, str) or not a.strip() for a in assets):
+        raise ValueError('profile.owned_assets must list nonempty asset names')
     rates = profile['tax_rates_for_sensitivity']
     if not isinstance(rates, list) or not rates:
         raise ValueError('profile.tax_rates_for_sensitivity must be a nonempty list')

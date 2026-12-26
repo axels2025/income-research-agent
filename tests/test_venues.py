@@ -220,3 +220,51 @@ class VenueTests(unittest.TestCase):
         self.assertIn('Fund4-19 |', prompt)
         self.assertNotIn('Fund2-0 |', prompt)
         self.assertIn('state what changed in reason', prompt)
+
+    def test_entitlement_replay(self):
+        ideas = [dict(title=name, score=3, prerequisite_status='household')
+                 for name in ('Parkhound driveway', 'AGL battery', 'Mortgage offset')]
+        ideas.extend([dict(title='APRA catalogue', score=9, prerequisite_status='rare',
+                           asset='copyright', why_now='x'*1200),
+                      dict(title='Legacy', score=4), dict(title='Invalid', prerequisite_status=[]),
+                      dict(title='Unknown demand', score=4, prerequisite_status='none')])
+        self.worker.ask.return_value.text = json.dumps(dict(ideas=ideas))
+        result = self.worker.discover({})
+        self.assertEqual((result['capped'], result['conditional_uncapped'], result['missing_or_invalid']),
+                         (1, 3, 2))
+        rows = {r['title']: r for r in self.db.execute('SELECT * FROM ideas')}
+        for item in ideas[:3]:
+            self.assertEqual(rows[item['title']]['score'], 3)
+        self.assertEqual(rows['Legacy']['score'], 4)
+        self.assertEqual(rows['Unknown demand']['score'], 4)
+        self.assertEqual(rows['APRA catalogue']['score'], 2)
+        self.assertTrue(rows['APRA catalogue']['why_now'].startswith('Conditional: needs existing copyright'))
+        self.assertIn('accessible route to the same mechanism is a distinct idea',
+                      self.worker.ask.call_args.args[1])
+
+    def test_legacy_rights(self):
+        upsert_idea(self.db, dict(title='Existing songwriting rights through APRA AMCOS', score=3))
+        for _ in range(2):
+            self.assertIsNone(self.worker.select_next())
+        row = self.db.execute('SELECT * FROM ideas').fetchone()
+        self.assertEqual(row['score'], 2)
+        self.assertEqual(row['why_now'].count('Conditional:'), 1)
+        self.db.execute("UPDATE ideas SET status='queued'")
+        self.worker.select_next()
+        self.assertEqual(self.db.execute('SELECT status FROM ideas').fetchone()[0], 'researching')
+
+    def test_purchase_and_confirmation(self):
+        from income_agent.runtime import classify_candidates
+        from income_agent.research import profile_text
+        self.config['profile']['owned_assets'] = ['patent']
+        self.assertIn('patent', profile_text(self.config))
+        url = 'https://example.org/rights'
+        for floor in (0, 1, 4):
+            self.config['discovery']['min_exploration_score'] = floor
+            items = [dict(prerequisite_status='acquirable', acquisition_url=url, sources=[url], score=7),
+                     dict(prerequisite_status='confirmed', asset='patent', score=6),
+                     dict(prerequisite_status='acquirable', score=9),
+                     dict(prerequisite_status='rare', score=1)]
+            classify_candidates(items, self.config)
+            cap = max(0, floor-1)
+            self.assertEqual([i['score'] for i in items], [7, 6, cap, min(cap, 1)])

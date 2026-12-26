@@ -102,6 +102,45 @@ def recent_rejections(db, venue=None):
                 return
 
 
+def classify_candidates(found, config):
+    counts = dict(capped=0, conditional_uncapped=0, missing_or_invalid=0)
+    ceiling = max(0, config['discovery']['min_exploration_score'] - 1)
+    for item in found:
+        status = item.get('prerequisite_status')
+        asset = str(item.get('asset') or 'entitlement')[:80]
+        if status == 'none':
+            continue
+        if status == 'confirmed':
+            if item.get('asset') in config['profile'].get('owned_assets', []):
+                continue
+        elif status == 'acquirable':
+            url = item.get('acquisition_url')
+            refs = item.get('sources')
+            if isinstance(url, str) and isinstance(refs, list) and url in refs:
+                try:
+                    route = urlsplit(url)
+                    if route.scheme == 'https' and route.hostname and not any(c.isspace() for c in url):
+                        continue
+                except ValueError:
+                    pass
+        elif status not in ('rare', 'household'):
+            counts['missing_or_invalid'] += 1
+            continue
+        if status in ('confirmed', 'acquirable'):
+            counts['missing_or_invalid'] += 1
+        item['why_now'] = f"Conditional: needs existing {asset} (unconfirmed). " + str(item.get('why_now', ''))
+        if status == 'household':
+            counts['conditional_uncapped'] += 1
+            continue
+        try:
+            score = float(item.get('score', 5))
+        except (TypeError, ValueError, OverflowError):
+            score = 5
+        item['score'] = min(ceiling, score)
+        counts['capped' if score > ceiling else 'conditional_uncapped'] += 1
+    return counts
+
+
 def discovery_context(db, venue=None):
     titles, counts, benchmark = [], {}, None
     for row in db.execute("SELECT title, category FROM ideas ORDER BY id DESC"):
@@ -199,6 +238,15 @@ class Worker:
     def select_next(self):
         """Keep exactly one idea in research. Owner-queued ideas go first, then score."""
         db = self.db
+        title = 'Existing songwriting rights through APRA AMCOS'
+        label = 'Conditional: needs existing songwriting rights (unconfirmed). '
+        if db.execute(
+            """UPDATE ideas SET score=?, why_now=substr(? || why_now,1,800), updated_at=?
+               WHERE title=? AND origin='discovered' AND status='discovered' AND score=3
+               AND why_now NOT LIKE 'Conditional:%'""",
+            (min(3, max(0, self.config['discovery']['min_exploration_score'] - 1)), label, now(), title)
+        ).rowcount:
+            event(db, 'discovery', 'Marked legacy idea conditional: ' + title)
         if db.execute("SELECT 1 FROM ideas WHERE status='researching'").fetchone():
             return None
         row = db.execute(
@@ -308,6 +356,7 @@ class Worker:
             self.config, sources.digest(items), existing, web, benchmark, feedback, venue), use_web=web,
             timeout=self.runtime['discovery_timeout_seconds'])
         found = research.parse_discovery(answer.text)
+        counts = classify_candidates(found, self.config)
         reply = research.extract_json(answer.text)
         note = reply.get('exploration_note')
         added = []
@@ -321,7 +370,7 @@ class Worker:
                 if idea_id:
                     added.append(idea_id)
             self.select_next()
-        return {'found': len(found), 'added': len(added), 'headlines': len(items),
+        return {**counts, 'found': len(found), 'added': len(added), 'headlines': len(items),
                 'screened': research.screening_log(reply.get('screened')),
                 **({'venue': venue['name']} if venue else {}),
                 'web_search': answer.used_web}

@@ -233,6 +233,7 @@ def profile_text(config):
         f'Risk tolerance: {p["risk_tolerance"]}',
         f'Goal: {p["goal"]}',
         f'Capital available: {p["capital"]}',
+        'Owned assets (empty means unknown): ' + str(p.get('owned_assets', [])),
     ]
     if p.get('marginal_tax_rate') is not None:
         lines.append(f'Assumed marginal tax rate: {p["marginal_tax_rate"] * 100:.0f}% '
@@ -315,7 +316,17 @@ def discovery_prompt(config, digest_text, existing_titles, web, benchmark=None, 
         'fund pages, practitioner communities, niche asset classes and business-like income. '
         'Novel ideas need the same evidence and honest scoring as familiar ones.',
         'Score annual after-tax dollars per A$100,000 and scalability. Score small capped perks below 5. '
-        'Disclose and penalise unconfirmed prerequisites such as having a mortgage. Score unsupported '
+        'Disclose and penalise unconfirmed prerequisites. Explain prerequisite_status and evidence in summary. '
+        'Use none for no special asset (unknown demand alone is separate), confirmed only for an explicit '
+        'Owned assets entry (copy exactly to asset), household for unconfirmed mortgage, driveway, spare '
+        'space, battery or ordinary spending (3–4 possible with a specific researchable question), '
+        'rare for unconfirmed music catalogue, patent or other unusual entitlement. Name the asset. '
+        'For rare, search and name an alternative checked in exploration_note even if unavailable. '
+        'Despite repeat exclusions, an accessible route to the same mechanism is a distinct idea. '
+        'Use acquirable only with acquisition_url in sources documenting realistic HTTPS access for an '
+        'Australian private investor. Include restrictions and operating requirements. Score purchased '
+        'economics including acquisition cost against cash without existing asset exemption. Without '
+        'evidence classify as unconfirmed (household or rare). Score unsupported '
         'claims zero. Positive exploratory scores need credible evidence despite genuine uncertainty. '
         'Never inflate scores to qualify for research.',
     ]
@@ -442,6 +453,7 @@ def discovery_prompt(config, digest_text, existing_titles, web, benchmark=None, 
         '{"ideas": [{"title": "short specific name", "category": "options|dividends|fixed '
         'income|credit|real assets|structured products|trading system|alternatives|business|other", "frequency": "monthly|'
         'quarterly|weekly|varies", "estimated_yield": "e.g. 0.5-1% per month (claimed)", '
+        '"prerequisite_status":"none|confirmed|household|rare|acquirable","asset":"","acquisition_url":"",'
         '"risk": "low|medium|high|very high", "summary": "3-5 sentences", "why_now": "1 '
         'sentence", "score": 0-10 attractiveness for this investor after risk, "sources": '
         '["https://..."]}], "screened": [{"name":"product","market":"venue","url":"https://...",'

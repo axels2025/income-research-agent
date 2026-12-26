@@ -322,6 +322,8 @@ def discovery_prompt(config, digest_text, existing_titles, web, benchmark=None, 
     if venue:
         parts.append(
             f"Search assignment — {venue['name']}. {venue['instruction']} "
+            "For product screening targets count at most two per issuer, manager or sponsor, exclude incompatible or unverified payment frequencies and switch issuer when one catalogue dominates (exempt government bonds, business listings, contracts and practitioner sources). "
+            "Immediately after mandatory hurdle and counts in exploration_note give compact counts matching screened names (Issuers by name, cadence failures, shortfall and sources attempted). "
             "Before detailed checks confirm monthly or quarterly payments from issuer or exchange records, otherwise record frequency as unknown if unverified. "
             "Use only available evidence. Aim for about half the ideas here, leaving the rest open. "
             "These targets can overlap with reserved slots. Return fewer ideas before filling any quota. "

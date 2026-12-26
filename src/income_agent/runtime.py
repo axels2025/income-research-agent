@@ -315,7 +315,7 @@ class Worker:
             if venue:
                 set_control(self.db, 'venue_cursor', (cursor + 1) % len(venues))
             if isinstance(note, str) and note.strip():
-                event(self.db, 'discovery', 'Exploration note: ' + note[:500])
+                event(self.db, 'discovery', 'Exploration note: ' + note[:982])
             for item in found[: self.runtime['max_ideas_per_discovery']]:
                 idea_id = upsert_idea(self.db, item)
                 if idea_id:

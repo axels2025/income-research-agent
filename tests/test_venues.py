@@ -179,11 +179,13 @@ class VenueTests(unittest.TestCase):
         index = names.index('Australian income ETFs')
         set_control(self.db, 'venue_cursor', index)
         gap = '-A$12345/yr vs cash, no sourced compensation Qtrly '
+        note = 'x' * 510 + ' Issuers: Example 2, cadence failures 1 ' + 'y' * 600
         def run(i, count):
             rows = [dict(name=f'Fund{i}-{j}', market='ASX ETF, currency carry',
                          reason=gap + 'x'*200, outcome='rejected', url='https://example.org/a')
                     for j in range(count)]
-            self.worker.ask.return_value.text = json.dumps(dict(ideas=[], screened=rows))
+            self.worker.ask.return_value.text = json.dumps(
+                dict(ideas=[], screened=rows, exploration_note=note))
             enqueue(self.db, 'discover', 'search', f'discover:{i}')
             self.db.commit()
             self.worker.run_task(claim(self.db, 600, 3))
@@ -191,12 +193,25 @@ class VenueTests(unittest.TestCase):
             return self.worker.ask.call_args.args[1]
 
         prompt = run(1, 5)
+        saved = self.db.execute("SELECT message FROM events WHERE message LIKE 'Exploration note:%'").fetchone()
+        self.assertEqual(saved[0], ('Exploration note: ' + note)[:1000])
+        for phrase in ('three independent issuers', 'Betashares', 'historical exchange yields',
+                       'actual ASX distribution announcements', 'specific shortfalls',
+                       'five fresh distinct confirmed monthly or quarterly ETFs'):
+            self.assertIn(phrase, prompt)
         for phrase in ('cdn.cboe.com', 'absent from the existing list', 'irregular realised gains',
                        'final annual tax statements', 'Freq unknown', 'after-tax cash hurdle'):
             self.assertIn(phrase, prompt)
         self.assertEqual(int(get_control(self.db, 'venue_cursor')), index + 1)
         for i in range(2, 5):
-            self.assertNotIn('cdn.cboe.com', run(i, 20))
+            other = run(i, 20)
+            self.assertNotIn('cdn.cboe.com', other)
+            for name in ('Betashares', 'Vanguard Australia', 'VanEck', 'Global X'):
+                self.assertNotIn(name, other)
+            for phrase in ('at most two per issuer', 'incompatible or unverified payment',
+                           'switch issuer when', 'cadence failures',
+                           'government bonds, business listings, contracts and practitioner sources'):
+                self.assertIn(phrase, other)
         set_control(self.db, 'venue_cursor', index)
         prompt = run(5, 0)
         self.assertEqual(prompt.count('ASX ETF, currency carry | Fund'), 40)

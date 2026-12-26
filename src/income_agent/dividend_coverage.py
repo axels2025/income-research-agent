@@ -8,15 +8,20 @@ from urllib.parse import urlsplit
 
 FORMAT = """
 Only for directly held operating companies paying common dividends (never banks,
-insurers, REITs, funds, ETFs, LICs or trusts), append one fenced block starting
+insurers, REITs, funds, ETFs, LICs, partnerships, MLPs or trusts), append one fenced block starting
 with ```fcf and ending with ```. Use [] if unavailable. JSON layout:
 ["ticker","ISO currency","millions","YYYY-MM-DD",[
-["FY","start","end","signed OCF","cash capex","common cash dividends","https URL","page/table","optional issuer FCF"]]]
+["FY","start","end","signed OCF","cash capex","cash dividends","https URL","page/table","optional issuer FCF"]],"common"]
 Use uppercase ticker and currency, one scale (units/thousands/millions/billions),
 latest fiscal year end and inclusive ISO dates. Repeat row for YTD and PRIOR_YTD
 unless latest results are FY. Take both interim columns from the current filing.
-Use decimal strings at disclosed precision, positive outflow magnitudes. Exclude
-preferred and minority distributions. Describe DRIP/scrip separately. Use []
+Use decimal strings at disclosed precision, positive outflow magnitudes. The optional sixth header
+element sets scope for every row (default "common"). Use "common" if no preferred
+class exists or common cash payments are separately disclosed for all periods.
+Otherwise use "all_shareholder_cash" only for cash dividends paid solely to the
+parent's shareholders including preferred. Never subtract preferred dividends
+from EPS notes or equity statements. Use [] for minority distributions, mixed
+financing lines, buybacks or declared but unpaid amounts in the dividend line. Describe DRIP/scrip separately. Use []
 for changed fiscal years, incompatible restatements, definitions or unclear scope.
 Omit last field if unavailable. Never claim trailing coverage without a successful
 FCF check. Discuss spectrum, acquisitions and lease principal separately.
@@ -25,10 +30,18 @@ FCF check. Discuss spectrum, acquisitions and lease principal separately.
 
 def eligible(idea):
     label = idea['title'] + ' ' + str(idea.get('category', ''))
-    return (not re.search(r'\b(?:banks?|insurance|insurers?|reits?|funds?|etfs?|lics?|trusts?|'
-                          r'bonds?|deposits?|options?|preferred|hybrids?)\b', label, re.I)
-            and re.search(r'\b(?:dividends?|stocks?|shares?|equities|equity)\b',
-                          label + ' ' + str(idea.get('summary', '')), re.I))
+    summary = str(idea.get('summary', ''))
+    if re.search(r'\b(?:banks?|insurance|insurers?|reits?|funds?|etfs?|lics?|trusts?|'
+                 r'partnerships?|mlps?|bonds?|deposits?|options?|preferred|hybrids?)\b',
+                 label, re.I):
+        return False
+    return bool(re.search(r'\b(?:dividends?|stocks?|shares?|equities|equity)\b',
+                          idea['title'] + ' ' + summary, re.I)
+                or (idea.get('category') in ('business', 'dividends')
+                    and re.search(r'\b(?:NYSE|NASDAQ|ASX|LSE|TSX|HKEX|SGX|NZX):\s*[A-Z0-9.-]+\b',
+                                  idea['title'], re.I)
+                    and re.search(r'\b(?:pays|payout ratio)\b', summary, re.I)))
+
 
 
 def number(value):
@@ -48,7 +61,9 @@ def parse(body):
         return None
     if not isinstance(block, list):
         raise ValueError
-    ticker, currency, scale, end, rows = block
+    ticker, currency, scale, end, rows, *extra = block
+    if extra not in ([], ['common'], ['all_shareholder_cash']):
+        raise ValueError
     if (not re.fullmatch('[A-Z0-9.-]{1,16}', ticker)
             or not re.fullmatch('[A-Z]{3}', currency)
             or scale not in ('units', 'thousands', 'millions', 'billions')
@@ -83,7 +98,7 @@ def parse(body):
                 or not first <= comparative < last or not start <= stop
                 or (stop-start).days >= 363 or not 358 <= (stop-comparative).days <= 372):
             raise ValueError
-    return (ticker, currency, scale, end), result
+    return (ticker, currency, scale, end), result, extra == ['all_shareholder_cash']
 
 
 def calculate(rows):
@@ -103,8 +118,7 @@ def differs(row):
 
 def check(idea, notes):
     bodies = {n['step']: n['body'] for n in notes if n['step'] in ('mechanics', 'evidence')}
-    if (not eligible(idea) or any('```affo' in b for b in bodies.values())
-            or not any('```fcf' in b for b in bodies.values())):
+    if not eligible(idea) or any('```affo' in b for b in bodies.values()):
         return ''
     unknown = 'TTM FCF dividend coverage unknown. '
     try:
@@ -113,12 +127,15 @@ def check(idea, notes):
             main, other = other, None
         if not main:
             return unknown + 'No transcription supplied by either stage.'
-        meta, rows = main
+        meta, rows, aggregate = main
         status = 'unverified single transcription'
         definition = any(map(differs, rows.values()))
         confirmed = False
         if other:
-            identity, refs = other
+            identity, refs, other_aggregate = other
+            if aggregate != other_aggregate and rows.keys() != refs.keys():
+                return unknown + 'Different scopes with unmatched periods.'
+            aggregate |= other_aggregate
             if identity != meta or any(rows[k][:2] != refs[k][:2] for k in rows.keys() & refs.keys()):
                 return unknown + 'Conflicting disclosures.'
             if refs.keys() - rows.keys():
@@ -144,6 +161,13 @@ def check(idea, notes):
     if 0 < paid <= fcf:
         warning = f', FCF fall to 1× at trailing dividends paid: {(fcf-paid)*100/fcf:.2f}%'
     note = ' Issuer FCF uses a different definition. Check uses OCF minus capex.' if definition else ''
+    label = 'common cash dividends'
+    if aggregate:
+        label = 'all shareholder cash dividends (including preferred)'
+        note += ' exact common-only coverage unknown'
+        if 0 < paid <= fcf:
+            note += ', not below this figure on the same cash flows'
+        note += '.'
     return (f'{meta[0]} TTM ending {end} ({period}, {status}), {meta[1]} {meta[2]}. '
-            f'FCF {fcf:f}, common cash dividends {paid:f}, coverage {coverage}, '
+            f'FCF {fcf:f}, {label} {paid:f}, coverage {coverage}, '
             f'payout {payout}, cash left {fcf-paid:f}{warning}.{note}')

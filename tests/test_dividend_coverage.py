@@ -141,3 +141,51 @@ class Coverage(unittest.TestCase):
         self.assertEqual(cash.check(self.idea, notes), '')
         for label in ('ETF', 'REIT', 'Bank', 'Trust', 'LIC', 'Insurer', 'Fund'):
             self.assertEqual(cash.check({'title': label+' dividends'}, self.notes()), '')
+
+    def test_listed_business(self):
+        idea = dict(title='Service Corporation International (NYSE: SCI)',
+                    category='business', summary='Pays US$1.44 annually')
+        self.assertTrue(cash.eligible(idea))
+        self.assertIn('No transcription', cash.check(idea, []))
+        for title in ('Title insurance (NYSE: FNF)', 'Partnership (NYSE: EPD)',
+                      'MLP', 'Royalty trust', 'REIT', 'Fund', 'Bond', 'Private business'):
+            self.assertFalse(cash.eligible(dict(idea, title=title)))
+
+    def test_pg_cash_flows(self):
+        rows = [
+            ['FY', '2025-07-01', '2026-06-30', '19556', '4409', '10232'],
+            ['YTD', '2026-07-01', '2026-09-30', '5767', '1366', '2603'],
+            ['PRIOR_YTD', '2025-07-01', '2025-09-30', '5408', '1200', '2549']]
+        for row in rows:
+            row.extend(['https://issuer.example/results', 'Cash flows'])
+        self.block = ['PG', 'USD', 'millions', '2026-06-30', rows, 'all_shareholder_cash']
+        self.ref = deepcopy(self.block)
+        for row in self.ref[4]:
+            row[6] = 'https://filing.example/report'
+        for phrase in ('2026-09-30', 'FCF 15340', 'including preferred', '10286',
+                       '1.4913×', '67.0535%', 'cash left 5054', 'not below this figure'):
+            self.assertIn(phrase, self.result_text())
+        task, _ = research.summary_prompt(self.idea, self.notes())
+        self.assertIn('only for the same payment scope', task)
+
+    def test_scope_disagreement(self):
+        original = self.result_text()
+        self.block.append('common')
+        self.assertEqual(original, self.result_text())
+        self.ref.append('all_shareholder_cash')
+        self.assertIn('including preferred', self.result_text())
+        self.assertIn(', corroborated)', self.result_text())
+        self.rows[0][5] = '11'
+        self.assertIn('Conflicting', self.result_text())
+        self.ref = []
+        self.block[-1] = 'mixed'
+        self.assertIn('unknown', self.result_text())
+        self.block[-1] = 'all_shareholder_cash'
+        for ocf in ('10', '-10'):
+            self.rows[0][3] = ocf
+            self.assertIn('not covered', self.result_text())
+            self.assertNotIn('not below', self.result_text())
+
+    def test_category_alone(self):
+        self.assertFalse(cash.eligible(dict(title='Private business', category='dividends',
+                                            summary='Pays annually')))

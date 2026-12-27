@@ -221,8 +221,35 @@ class VenueTests(unittest.TestCase):
         self.assertNotIn('Fund2-0 |', prompt)
         self.assertIn('state what changed in reason', prompt)
 
+    def test_property_replay(self):
+        asset = 'Existing residential investment property meeting DHA location and specification'
+        self.worker.ask.return_value.text = json.dumps(dict(ideas=[
+            dict(title='DHA lease', asset=asset, prerequisite_status='household', score=4)]))
+        result = self.worker.discover({})
+        self.assertEqual((result['reclassified'], result['capped']), (1, 1))
+        self.assertEqual(self.db.execute('SELECT score FROM ideas').fetchone()[0], 2)
+        self.assertIsNone(self.worker.select_next())
+        for phrase in ('first seek a purchase route', 'annual dollar gap', 'sourced total price',
+                       'only for confirmed or ordinary household', 'affordability is unknown'):
+            self.assertIn(phrase, self.worker.ask.call_args.args[1])
+
+    def test_standalone_assets(self):
+        from income_agent.runtime import classify_candidates
+        url = 'https://example.org/business'
+        assets = ['commercial premises', 'specialist equipment fleet', 'vehicle fleet',
+                  'Existing furnished spare bedroom or independently habitable residential accommodation',
+                  'spare room or rental property', 'home battery']
+        items = [dict(asset=a, score=6, prerequisite_status='household',
+                      summary='Unlike investment property') for a in assets]
+        items.extend([dict(asset='leased commercial premises', score=6, prerequisite_status=s,
+                           summary='A$350,000 laundromat', acquisition_url=url, sources=[url])
+                      for s in ('none', 'acquirable')])
+        counts = classify_candidates(items, self.config)
+        self.assertEqual(counts['reclassified'], 3)
+        self.assertEqual([i['score'] for i in items], [2, 2, 2, 6, 6, 6, 6, 6])
+
     def test_entitlement_replay(self):
-        ideas = [dict(title=name, score=3, prerequisite_status='household')
+        ideas = [dict(title=name, asset=name, score=3, prerequisite_status='household')
                  for name in ('Parkhound driveway', 'AGL battery', 'Mortgage offset')]
         ideas.extend([dict(title='APRA catalogue', score=9, prerequisite_status='rare',
                            asset='copyright', why_now='x'*1200),
@@ -230,6 +257,7 @@ class VenueTests(unittest.TestCase):
                       dict(title='Unknown demand', score=4, prerequisite_status='none')])
         self.worker.ask.return_value.text = json.dumps(dict(ideas=ideas))
         result = self.worker.discover({})
+        self.assertEqual(result['reclassified'], 0)
         self.assertEqual((result['capped'], result['conditional_uncapped'], result['missing_or_invalid']),
                          (1, 3, 2))
         rows = {r['title']: r for r in self.db.execute('SELECT * FROM ideas')}

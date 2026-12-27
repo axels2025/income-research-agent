@@ -226,10 +226,12 @@ def _blended_rate(tiers, capital):
     if not isinstance(tiers, list):
         return None
     lower = weighted = 0
-    for band in tiers:
+    for index, band in enumerate(tiers):
         if not isinstance(band, dict):
             return None
         upper = num(band.get('up_to'))
+        if index == len(tiers) - 1 and 'up_to' in band and band['up_to'] is None:
+            upper = float('inf')
         rate = num(band.get('rate_pct'))
         if upper is None or upper <= lower or rate is None or not 0 <= rate <= 15:
             return None

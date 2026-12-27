@@ -197,7 +197,8 @@ STEPS = [
         'gross_cash_yield_pct and unit income null and explain retained income in notes. '
         'Exclude account switches and mortgage offsets.\n'
         '- Rank by effective rate on example capital. For marginal bands include sourced '
-        'cash_benchmark.tiers as ascending objects with numeric up_to (cumulative balance) '
+        'cash_benchmark.tiers as ascending objects with required numeric up_to (cumulative balance, '
+        'explicit null only for an unlimited final band) '
         'and rate_pct covering all capital. Keep headline in rate_pct. Omit tiers for flat rates.\n'
         '- cash_benchmark: the best CURRENT ongoing, unconditional (no intro or bonus) cash '
         'rate available to an investor in {jurisdiction}, from the bank\'s own rate page, with '
@@ -331,8 +332,17 @@ def discovery_prompt(config, digest_text, existing_titles, web, benchmark=None, 
         'Use none for no special asset (unknown demand alone is separate), confirmed only for an explicit '
         'Owned assets entry (copy exactly to asset), household for unconfirmed mortgage, driveway, spare '
         'space, battery or ordinary spending (3–4 possible with a specific researchable question), '
-        'rare for unconfirmed music catalogue, patent or other unusual entitlement. Name the asset. '
-        'For rare, search and name an alternative checked in exploration_note even if unavailable. '
+        'including mixed alternatives where a spare room suffices. Name the asset. '
+        'For unconfirmed music catalogue, patent, unusual entitlement or standalone asset, first '
+        'seek a purchase route. Investment property, commercial premises and specialist fleets are '
+        'never household. If documented use acquirable and score the purchase including acquisition '
+        'expenses and working capital. Reject uncompensated material cash shortfalls in screened '
+        'with the annual dollar gap. Only without a documented route use rare, name the purchasable '
+        'alternative checked in exploration_note and add a screened row for each product checked. '
+        'For every business or property summary give purchase route, sourced total price or range '
+        'and annual after-tax gap to cash per A$100,000 (write "unknown" for missing facts). '
+        'Flag totals above A$100,000. With unspecified capital affordability is unknown, never '
+        'grounds for rare or a score cap. '
         'Despite repeat exclusions, an accessible route to the same mechanism is a distinct idea. '
         'Use acquirable only with acquisition_url in sources documenting realistic HTTPS access for an '
         'Australian private investor. Include restrictions and operating requirements. Score purchased '
@@ -406,7 +416,8 @@ def discovery_prompt(config, digest_text, existing_titles, web, benchmark=None, 
         "after tax and known recurring costs on the same A$100,000 against cash rechecked this run. "
         "Only a gap exceeding A$200/year and documented rate, FX or yield uncertainty is material. "
         "Near ties are mixed evidence. Unknown or incomparable income stays unknown. Exempt incremental "
-        "income from existing assets such as driveway licensing when cash principal is retained. "
+        "income such as driveway licensing only for confirmed or ordinary household assets when "
+        "cash principal is retained. Always compare standalone property and fleet purchases to cash. "
         "For a material shortfall allow only 3–4 at most with a specific compensating benefit, HTTPS "
         "source and researchable question in why_now, e.g. contractual indexation, principal protection "
         "or documented total return after fees above same-period cash. Dividend growth streaks, defensive "
@@ -514,6 +525,22 @@ def individual_note(idea):
                                   r'term deposits?|shares?|FLOT|ILB|GGOV|FALN|MINT|PFXF)\b', title, re.I))
 
 
+def _exit_candidate(idea):
+    label = (idea['title'] + ' ' + str(idea.get('category', ''))).lower()
+    if re.search(r'\b(?:etfs?|exchange.traded funds?|open.ended|ilb|flot|jepq|options?|'
+                 r'covered calls?|puts?|forex|fx|deposits?|unlisted|leases?|owner.operated|'
+                 r'businesses?|otc|private placement)\b', label):
+        return False
+    if re.search(r'\b(?:listed trusts?|reits?|a-reits?|closed.end(?:ed)? funds?|lics?|'
+                 r'listed investment (?:trusts?|companies|company)|evo|sncha|cvchb)\b', label):
+        return True
+    if re.search(r'\b(?:asx|listed|exchange.traded)\b', label) and re.search(
+            r'\b(?:trusts?|notes?|bonds?)\b', label):
+        return True
+    return bool(re.search(r'\b(?:shares?|stocks?|equities|equity)\b', label)
+                and not re.search(r'\b(?:property|funds?|rentals?|private equity)\b', label))
+
+
 def _price_barrier(idea):
     text = ' '.join(idea.get(k) or '' for k in ('title', 'summary'))
     return not re.search(r'\b(?:AT[- ]?1|additional tier 1)\b', text, re.I) and bool(
@@ -602,6 +629,19 @@ def step_prompt(config, idea, step_key, prior_notes, digest_text, web):
             'cover and maturities for corporate bonds, parent liquidity for insurers/banks, '
             'occupancy or break-even use for rentals. Prioritise existing FCF, AFFO and Owner '
             'economics checks. Reference results without duplicating calculations.')
+        if _exit_candidate(idea):
+            parts.append(
+                'In that block add one Exit capacity line for directly held listed shares, '
+                'listed trusts, closed-end funds or exchange-traded notes/corporate bonds only. '
+                'One clause suffices if turnover is clearly ample. Otherwise compare position '
+                'with floor(daily units × 20 sessions × 10% participation) × dated unit price '
+                'in AUD (convert pence to pounds and cite dated FX). Label both assumptions, '
+                'add 5% only if 10% fails or is close. Cite volume basis, period and URL for '
+                'multi-session median or average. Otherwise mark representative capacity '
+                'unknown and label any isolated observation a single-day scenario. Neither '
+                'guaranteed execution nor recommended position size.'
+                if step_key == 'risks' else
+                'Reuse the risks Exit capacity line and assumptions if present. Do not recalculate.')
         if funding := _funding_check(idea):
             parts.append(funding)
         if _parent_stress_candidate(idea):
@@ -1550,6 +1590,10 @@ def summary_prompt(idea, notes, figures=None, profile=None):
         'numeric exit threshold exactly with its current measured value and date from the '
         'notes or state current value unknown and name the missing input. Never add thresholds '
         'unsupported by the notes.')
+    if _exit_candidate(idea):
+        task += (' Only if present in the notes, copy the Exit capacity line into risk_summary. '
+                 'Never calculate or infer it. Exclude it from metrics_inputs, stress_scenarios '
+                 'and expected_range.')
     if _price_barrier(idea):
         task += (' In one sentence in income.reliability or risk_summary repeat the nearest '
                  'dated Barrier cushion or named missing input from risks and payment implications, '

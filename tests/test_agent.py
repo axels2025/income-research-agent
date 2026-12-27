@@ -276,8 +276,8 @@ class TestForex(Base):
             self.assertIn("constant latest-payment equivalents", str(parts))
             hashes.append(hashlib.sha256(json.dumps(parts).encode()).hexdigest())
         self.assertEqual(hashes, [
-            '1493d39f163216f6c03ef905ac54f11b6cb0fd4328315add55ffb8d206d009e0',
-            '4307e64599211b61139951a5034a87c82ac46f684647fc100d6b2b1557f97450'])
+            '085a98857f5d56bd9cdd4d2ac40eff33be686ef70fe578a37eae31eab29f5f87',
+            'f5854f88dc3ca5bd8ed86abf485f5ae2f029c918f4c301696d8e7087b399b01c'])
 
     def test_forex_isolation(self):
         from income_agent import forex

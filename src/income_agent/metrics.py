@@ -254,6 +254,51 @@ def _limited_rate(conditions, capital):
     return False
 
 
+def _regular_table(history, price, quote, tax, values, warnings):
+    from statistics import mean, median
+
+    observations = history['observations']
+    frequency = history['schedule']
+    amounts = [a for _, a in observations]
+    paid = [a for a in amounts if a]
+    note = (f"{len(amounts)} {'monthly' if frequency == 12 else 'quarterly'} periods "
+            f"({observations[0][0]} to {observations[-1][0]}), periods missed "
+            f"{len(amounts)-len(paid)}. Mean and median include zeros for misses. ")
+    if history['transition']:
+        warning = 'Frequency change. Trailing total includes longer accrual, unsuitable as normal annual yield.'
+        warnings.append(warning)
+        note += warning + ' '
+    rows = []
+    if len(amounts) >= (6 if frequency == 12 else 4) and paid:
+        average = mean(amounts)
+        gross = average * frequency / price * 100
+        values['gross_yield_regular_pct'] = gross
+        note += f'Annualised mean {gross:.2f}% gross'
+        if tax is not None:
+            net = gross * (1-tax)
+            note += f', {net:.2f}% after flat {tax:.1%} tax'
+            if 'benchmark_after_tax_pct' in values:
+                note += f", {net-values['benchmark_after_tax_pct']:+.2f} pp vs after-tax cash"
+        note += ', before trading costs, excluding unverified franking. Historical only. '
+        if len(amounts) < frequency:
+            note += 'Less than one full year, seasonality not captured. '
+        units = math.floor(values['units']) if 'units' in values else None
+        for label, amount in [('Mean', average), ('Latest made', paid[-1]),
+                              ('Median', median(amounts)), ('Lowest payment made', min(paid))]:
+            cash = amount * units if units is not None else None
+            row = [label, f'{amount:.6f}', 'unknown' if cash is None else f'{cash:,.2f}']
+            if tax is not None:
+                row.append('unknown' if cash is None else f'{cash*(1-tax):,.2f}')
+            rows.append(row)
+        if units is not None:
+            note += f'{units:,} whole units. '
+    else:
+        note += 'Regular statistics unknown, insufficient history. '
+    return dict(title=f'Regular distributions ({quote})', rows=rows,
+                columns=['Period', 'Per unit', 'Gross cash'] + (['After tax'] if tax is not None else []),
+                note=note + ' '.join(history['sources']))
+
+
 def compute(inputs, profile=None, report=None, idea=None, extra_warnings=None):
     """Return {"values", "rows", "tables", "assumptions", "warnings", "inputs"}.
 
@@ -685,6 +730,12 @@ def _compute(inputs, profile, report, idea, warnings):
                              'loss only. Excludes convexity, defaults and capital-loss tax effects. '
                              'Illustration only, no forecast or spread sensitivity implied.'})
 
+    regular = (provenance or {}).get('income_per_unit_trailing_12m') if isinstance(provenance, dict) else None
+    if (isinstance(regular, dict) and isinstance(regular.get('regular'), dict)
+            and regular['regular'].get('schedule') == payments and quote and price and trailing
+            and not short_option and not avoided):
+        tables.append(_regular_table(regular['regular'], price, quote,
+                                     num(profile.get('marginal_tax_rate')), v, warnings))
     # Only merged key figures carry provenance. Secondary prices have already
     # passed the two-vendor checks in research._secondary_close.
     if (quote and price and trailing is not None and run_rate is not None

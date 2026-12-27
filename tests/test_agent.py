@@ -276,8 +276,8 @@ class TestForex(Base):
             self.assertIn("constant latest-payment equivalents", str(parts))
             hashes.append(hashlib.sha256(json.dumps(parts).encode()).hexdigest())
         self.assertEqual(hashes, [
-            '2e9c5fb1eb0c1cdf6021c7ea053178c8a41c62d68643967eb12870ac80fd036a',
-            '58aa810af1d2ccd0ec550382d3f6568d1d9695c04d19afde715787c3fbc5e044'])
+            '1493d39f163216f6c03ef905ac54f11b6cb0fd4328315add55ffb8d206d009e0',
+            '4307e64599211b61139951a5034a87c82ac46f684647fc100d6b2b1557f97450'])
 
     def test_forex_isolation(self):
         from income_agent import forex
@@ -1038,6 +1038,46 @@ class TestFigures(unittest.TestCase):
         self.assertIn('policy_rate_pct = 0.0485 looks like a fraction', joined)
         self.assertIn('cash_benchmark.rate_pct = 0.045 looks like a fraction', joined)
 
+    def test_regular_distributions(self):
+        amounts = [.132470, .035221, .050700, .043779, .047623, .040251,
+                   .035108, .050236, .056704, .048721, .048259, .055524]
+        records = [[f'2026-{i:02}-{day:02}', amount] for i, (day, amount) in
+                   enumerate(zip([2, 2, 2, 1, 1, 1, 1, 3, 1, 1, 2, 1], amounts), 1)]
+        meta = dict(source='https://issuer.example/history', as_of='2026-12-18')
+        raw = dict(meta, history_type='issuer', coverage_start='2025-12-18', count=12,
+                   value=.644596, payments=records, variable_distribution=True,
+                   regime_start='2026-02-02', regime_source=meta['source'])
+
+        def parse(**changes):
+            return research.parse_figures(figures_text(
+                quote_currency='AUD', income_currency='AUD', price=dict(meta, value=7.07),
+                cash_benchmark=dict(FIGURES['cash_benchmark'], rate_pct=5.75),
+                income_per_unit_trailing_12m=dict(raw, **changes)))
+
+        figures = parse()
+        profile = dict(currency='AUD', marginal_tax_rate=.32)
+        inputs, _ = research.merge_figures({}, figures)
+        result = research.metrics.compute(inputs, profile)
+        report = '\n'.join(research.metrics.markdown_lines(result))
+        task, data = research.summary_prompt({'title': 'YMAX'}, [], figures, profile)
+        for phrase in ['0.046557', '7.90%', '5.37%', '+1.46 pp', '0.048259', '0.035108',
+                       '464.', '337.', '534.', 'Frequency change', '11 monthly']:
+            self.assertIn(phrase, report)
+            self.assertIn(phrase, data)
+        self.assertIn('verdict_reason', task)
+        self.assertNotIn('After tax', research.metrics.compute(inputs, {'currency': 'AUD'})['tables'][0]['columns'])
+        self.assertEqual(research.figures_for_prompt(figures),
+                         research.figures_for_prompt(parse(variable_distribution=False)))
+        for bad in [dict(regime_source=''), dict(payments=records[:-1]), dict(value=.65),
+                    dict(exceptions=[dict(date=records[-1][0], amount=.01, reason='special')])]:
+            item = parse(**bad)['fields'][research.TRAILING]
+            self.assertNotIn('regular', item)
+            self.assertIn('value', item)
+        adjusted = parse(exceptions=[dict(date=records[-1][0], amount=.01, reason='special',
+                                          source=meta['source'])])
+        self.assertAlmostEqual(adjusted['fields'][research.TRAILING]['regular']['observations'][-1][1],
+                               .045524)
+
     def test_confirmed_skips(self):
         meta = dict(source='https://issuer.example/history', as_of='2026-12-31')
         records = [[f'2026-{i:02}-10', .128] for i in range(1, 10)] + [['2026-12-10', .1305]]
@@ -1054,6 +1094,22 @@ class TestFigures(unittest.TestCase):
             inputs, _ = research.merge_figures({}, research.parse_figures(note))
             return research.metrics.compute(inputs, {'marginal_tax_rate': .32})
 
+        schp = dict(history, as_of='2026-12-18', coverage_start='2025-12-18',
+                    skipped_months=['2026-01', '2026-02', '2026-03'],
+                    payments=[['2025-12-19', .1766], ['2026-04-01', .0274], ['2026-05-01', .0958],
+                              ['2026-06-01', .2031], ['2026-07-01', .2214], ['2026-08-03', .2160],
+                              ['2026-09-01', .0773], ['2026-10-01', .0560], ['2026-11-02', .0799],
+                              ['2026-12-01', .1290]])
+        self.assertIn('gross_yield_trailing_pct', calculate(schp)['values'])
+        partial = dict(schp, skipped_months=['2026-02', '2026-03'])
+        self.assertNotIn('gross_yield_trailing_pct', calculate(partial)['values'])
+        shifted = dict(partial, january_ex_date='2025-12-19', variable_distribution=True)
+        self.assertIn('gross_yield_regular_pct', calculate(shifted)['values'])
+        self.assertNotIn('gross_yield_trailing_pct',
+                         calculate(dict(schp, skipped_months=['2026-01', '2026-02']))['values'])
+        skipped = calculate(dict(history, variable_distribution=True))
+        self.assertIn('periods missed 2', str(skipped))
+        self.assertIn('0.106875', str(skipped))
         result = calculate(history)
         for key, expected in [('after_tax_yield_trailing_pct', 3.44),
                               ('excess_after_tax_trailing_pp', -.30),

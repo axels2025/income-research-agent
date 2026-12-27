@@ -157,7 +157,13 @@ STEPS = [
         'through as_of (research date). Include history_type ("issuer" or "exchange"), '
         'coverage_start (YYYY-MM-DD), payments ([[ex-date YYYY-MM-DD, amount], ...]) and '
         'skipped_months (YYYY-MM of each missed scheduled ex-date) inside the trailing object. '
-        'For incomplete history explain missing evidence in discrepancies.\n'
+        'For variable per-unit securities only (never fixed coupons), include these fields even '
+        'at full count, skipped_months [], and variable_distribution true. Document any change '
+        'from longer periods with regime_start (first regular ex-date) and regime_source. '
+        'List exceptional components as exceptions [{date,amount,reason,source}] within payments. '
+        'Set january_ex_date only for a documented January slot moved to December. '
+        'Use dated HTTPS issuer/exchange evidence for each adjustment, cite dates in note. '
+        'If uncertain omit variable_distribution. For incomplete history explain missing evidence in discrepancies.\n'
         '- income_per_unit_run_rate_annual: latest regular payout x payments per year, '
         'excluding one-off, special or year-end top-up payouts (name them in "note").\n'
         'Distribution exception: search issuer and exchange (including ASX) announcements '
@@ -912,13 +918,13 @@ def _redemption(raw):
     return result
 
 
-def _skip_history(raw, item, frequency):
+def _payment_slots(raw, item, frequency):
     count = item['count']
-    records, skipped = raw.get('payments'), raw.get('skipped_months')
-    if not (frequency in (4, 12) and 0 < count < frequency
+    records, skipped = raw.get('payments'), raw.get('skipped_months', [])
+    if not (frequency in (4, 12) and count and 0 < count <= frequency
             and raw.get('history_type') in ('issuer', 'exchange')
             and isinstance(records, list) and len(records) == count
-            and isinstance(skipped, list) and len(skipped) == frequency - count):
+            and isinstance(skipped, list) and len(skipped) <= frequency):
         return None
     try:
         if not urlsplit(item['source']).hostname:
@@ -927,7 +933,7 @@ def _skip_history(raw, item, frequency):
         start = date.fromisoformat(raw.get('coverage_start'))
         if (start.year + 1, start.month, start.day) > (end.year, end.month, end.day):
             return None
-        months = set()
+        slots = {}
         total = Decimal(0)
         for record in records:
             if not isinstance(record, list) or len(record) != 2:
@@ -939,21 +945,84 @@ def _skip_history(raw, item, frequency):
                     or not isinstance(amount, (float, int)) or not metrics.num(amount)
                     or amount <= 0):
                 return None
-            months.add(stamp[:7])
+            month = stamp[:7]
+            if stamp == raw.get('january_ex_date'):
+                if frequency != 12 or day.month != 12:
+                    return None
+                month = f'{day.year+1}-01'
+            slots[month] = (stamp, float(amount))
             total += Decimal(str(float(amount)))
+        # Both December boundaries can lie inside a rolling year. Require
+        # explicit coverage of every intervening month, including January.
+        overlap = (frequency == 12 and end.month == 12 and f'{end.year-1}-12' in slots
+                   and f'{end.year}-01' in skipped)
+        if frequency == 12 and any(not 0 <= (end.year-int(k[:4]))*12 + end.month-int(k[-2:])
+                                   < 12 + overlap for k in slots):
+            return None
+        if len(slots) != count or len(skipped) + count != frequency + overlap:
+            return None
         for month in skipped:
             day = date.fromisoformat(month + '-01')
             if not 0 <= (end.year - day.year) * 12 + end.month - day.month < 12:
                 return None
-            months.add(month)
-        if frequency == 4 and len({(int(month[-2:]) - 1) // 3 for month in months}) != 4:
+            if month != day.isoformat()[:7] or month in slots:
+                return None
+            slots[month] = (month + '-01', 0)
+        if frequency == 4 and len({(int(month[-2:]) - 1) // 3 for month in slots}) != 4:
             return None
-        if len(months) != frequency or abs(total - Decimal(str(item['value']))) > Decimal('1e-10'):
+        if abs(total - Decimal(str(item['value']))) > Decimal('1e-10'):
             return None
     except (TypeError, ValueError, OverflowError):
         return None
-    return dict(schedule=frequency, payments=records, skipped_months=skipped,
-                coverage_start=start.isoformat(), history_type=raw['history_type'])
+    return dict(sorted(slots.values()))
+
+
+def _skip_history(raw, item, frequency):
+    if _payment_slots(raw, item, frequency):
+        return dict(schedule=frequency, payments=raw['payments'], skipped_months=raw['skipped_months'],
+                    coverage_start=raw['coverage_start'], history_type=raw['history_type'])
+
+
+def _regular_history(raw, item, frequency):
+    if raw.get('variable_distribution') is not True:
+        return
+    slots = _payment_slots(raw, item, frequency)
+    if not slots or len(slots) != frequency:
+        return
+    start = raw.get('regime_start', min(slots))
+    if not isinstance(start, str) or ('regime_start' in raw and not slots.get(start)):
+        return
+    sources = []
+
+    def supported(url):
+        try:
+            return bool(_https(url) and urlsplit(url).hostname)
+        except (TypeError, ValueError):
+            return False
+
+    if 'regime_start' in raw:
+        if not supported(raw.get('regime_source')):
+            return
+        sources.append(raw['regime_source'])
+    exceptions = raw.get('exceptions', [])
+    if not isinstance(exceptions, list):
+        return
+    seen = set()
+    for entry in exceptions:
+        if not isinstance(entry, dict):
+            return
+        day, amount = entry.get('date'), entry.get('amount')
+        if type(amount) not in (int, float):
+            return
+        if (not isinstance(day, str) or day in seen or not amount or not 0 < amount < slots.get(day, 0)
+                or not isinstance(entry.get('reason'), str) or not entry['reason'].strip()
+                or not supported(entry.get('source'))):
+            return
+        seen.add(day)
+        slots[day] -= amount
+        sources.append(entry['source'])
+    return dict(schedule=frequency, transition=start > min(slots), sources=sources,
+                observations=[[d, a] for d, a in slots.items() if d >= start])
 
 
 def _parse_figures(text):
@@ -1024,6 +1093,10 @@ def _parse_figures(text):
         else:
             drop(TRAILING, f'sums {t12["count"]:g} declarations but payments_per_year is {payments:g} '
                  '(need full-year issuer or exchange history, matching dated amounts and skipped months)')
+    if not fallback and TRAILING in fields and t12.get('count'):
+        regular = _regular_history(data[TRAILING], t12, payments)
+        if regular:
+            t12['regular'] = regular
     out = {'fields': fields}
     if data.get('redemption') is not None:
         terms = _redemption(data['redemption'])
@@ -1195,6 +1268,8 @@ def merge_figures(inputs, figures):
                      'note': item.get('note', '')[:300]}
         if key == 'income_per_unit_trailing_12m' and 'count' in item:
             prov[key]['count'] = item['count']
+            if 'regular' in item:
+                prov[key]['regular'] = item['regular']
             if 'skip_history' in item:
                 prov[key]['skip_history'] = item['skip_history']
 
@@ -1292,6 +1367,8 @@ def figures_for_prompt(figures, limit=FIGURES_PROMPT_LIMIT):
     if figures.get('documented_costs'):
         view['documented_costs'] = list(figures['documented_costs'])
     for item in view['fields'].values():
+        item.pop('regular', None)
+        item.pop('skip_history', None)
         item['note'] = item.get('note', '')[:240]
     text = dump()
     while len(text) > limit and view['discrepancies']:
@@ -1537,6 +1614,15 @@ def summary_prompt(idea, notes, figures=None, profile=None):
                  "stress_scenarios. Mention only in income.reliability in at most one sentence labelled "
                  "calculated scenario. Annual crossover does not recover prior shortfalls. Never upgrade "
                  "the verdict on crossover or override total-return and drawdown tests.")
+    if (figures or {}).get('fields', {}).get(TRAILING, {}).get('regular'):
+        preview = metrics.compute(merge_figures({}, figures)[0], profile)
+        for table in preview['tables']:
+            if table['title'].startswith('Regular distributions'):
+                data += '\nCalculated historical payments: ' + json.dumps(table)
+                task += ('\nInclude these historical figures alongside latest in income.reliability. '
+                         'Never annualise median or imply a floor. On transition retain trailing cash '
+                         'but never describe it as normal 12-month yield. Give annualised mean gap '
+                         'to cash in verdict_reason (unknown if unavailable).')
     if 'withdrawal_condition' in (figures or {}):
         inputs, _ = merge_figures({}, figures)
         preview = metrics.compute(inputs, profile)

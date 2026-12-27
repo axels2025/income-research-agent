@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 import fcntl
 import json
 import math
+import re
 from urllib.parse import urlsplit
 from pathlib import Path
 import signal
@@ -103,11 +104,18 @@ def recent_rejections(db, venue=None):
 
 
 def classify_candidates(found, config):
-    counts = dict(capped=0, conditional_uncapped=0, missing_or_invalid=0)
+    counts = dict(capped=0, conditional_uncapped=0, missing_or_invalid=0, reclassified=0)
     ceiling = max(0, config['discovery']['min_exploration_score'] - 1)
     for item in found:
         status = item.get('prerequisite_status')
-        asset = str(item.get('asset') or 'entitlement')[:80]
+        asset = str(item.get('asset') or 'entitlement')
+        if status == 'household' and re.search(
+                r'\b(investment property|rental property|commercial premises|warehouse|'
+                r'(?:vehicle|equipment) fleet)\b', asset, re.I):
+            # A spare room offered as an alternative is sufficient on its own.
+            if not re.search(r'\bspare (?:bed)?room or\b|\bor (?:a )?spare (?:bed)?room\b', asset, re.I):
+                status = item['prerequisite_status'] = 'rare'
+                counts['reclassified'] += 1
         if status == 'none':
             continue
         if status == 'confirmed':
@@ -128,6 +136,7 @@ def classify_candidates(found, config):
             continue
         if status in ('confirmed', 'acquirable'):
             counts['missing_or_invalid'] += 1
+        asset = re.sub(r'^existing\s+', '', asset, flags=re.I)[:80]
         item['why_now'] = f"Conditional: needs existing {asset} (unconfirmed). " + str(item.get('why_now', ''))
         if status == 'household':
             counts['conditional_uncapped'] += 1

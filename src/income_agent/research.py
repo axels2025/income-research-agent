@@ -331,8 +331,17 @@ def discovery_prompt(config, digest_text, existing_titles, web, benchmark=None, 
         'Use none for no special asset (unknown demand alone is separate), confirmed only for an explicit '
         'Owned assets entry (copy exactly to asset), household for unconfirmed mortgage, driveway, spare '
         'space, battery or ordinary spending (3–4 possible with a specific researchable question), '
-        'rare for unconfirmed music catalogue, patent or other unusual entitlement. Name the asset. '
-        'For rare, search and name an alternative checked in exploration_note even if unavailable. '
+        'including mixed alternatives where a spare room suffices. Name the asset. '
+        'For unconfirmed music catalogue, patent, unusual entitlement or standalone asset, first '
+        'seek a purchase route. Investment property, commercial premises and specialist fleets are '
+        'never household. If documented use acquirable and score the purchase including acquisition '
+        'expenses and working capital. Reject uncompensated material cash shortfalls in screened '
+        'with the annual dollar gap. Only without a documented route use rare, name the purchasable '
+        'alternative checked in exploration_note and add a screened row for each product checked. '
+        'For every business or property summary give purchase route, sourced total price or range '
+        'and annual after-tax gap to cash per A$100,000 (write "unknown" for missing facts). '
+        'Flag totals above A$100,000. With unspecified capital affordability is unknown, never '
+        'grounds for rare or a score cap. '
         'Despite repeat exclusions, an accessible route to the same mechanism is a distinct idea. '
         'Use acquirable only with acquisition_url in sources documenting realistic HTTPS access for an '
         'Australian private investor. Include restrictions and operating requirements. Score purchased '
@@ -406,7 +415,8 @@ def discovery_prompt(config, digest_text, existing_titles, web, benchmark=None, 
         "after tax and known recurring costs on the same A$100,000 against cash rechecked this run. "
         "Only a gap exceeding A$200/year and documented rate, FX or yield uncertainty is material. "
         "Near ties are mixed evidence. Unknown or incomparable income stays unknown. Exempt incremental "
-        "income from existing assets such as driveway licensing when cash principal is retained. "
+        "income such as driveway licensing only for confirmed or ordinary household assets when "
+        "cash principal is retained. Always compare standalone property and fleet purchases to cash. "
         "For a material shortfall allow only 3–4 at most with a specific compensating benefit, HTTPS "
         "source and researchable question in why_now, e.g. contractual indexation, principal protection "
         "or documented total return after fees above same-period cash. Dividend growth streaks, defensive "

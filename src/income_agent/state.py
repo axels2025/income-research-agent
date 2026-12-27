@@ -67,12 +67,13 @@ IMPROVEMENTS_SCHEMA = """
         review TEXT NOT NULL DEFAULT '', decision TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
         commit_sha TEXT NOT NULL DEFAULT '', started_at REAL NOT NULL, deployed_at REAL,
         reviewed_at REAL, updated_at REAL NOT NULL, kind TEXT NOT NULL DEFAULT 'improve',
-        trigger TEXT NOT NULL DEFAULT '', retry_after REAL);
+        trigger TEXT NOT NULL DEFAULT '', retry_after REAL,
+        evidence TEXT NOT NULL DEFAULT '');
 """
 
 
 IMPROVEMENTS_COLUMNS = (('kind', "TEXT NOT NULL DEFAULT 'improve'"), ('trigger', "TEXT NOT NULL DEFAULT ''"),
-                        ('retry_after', 'REAL'))
+                        ('retry_after', 'REAL'), ('evidence', "TEXT NOT NULL DEFAULT ''"))
 
 
 def migrate_improvements(db):

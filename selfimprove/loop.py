@@ -4,17 +4,20 @@ Runs the research worker and dashboard as child processes and, between research 
 drives improvement cycles with the Codex CLI:
 
   evaluate & plan → independent critique → implement (adjusted plan) + tests
-  → automatic verification → deploy (commit, tag, push, restart)
-  → release review of the first idea researched on the new version → keep | rollback
+  → automatic verification → known-answer check against the old version (proven or dropped)
+  → deploy (commit, tag, push, restart) → release review of the first live run
 
-Only one improvement is ever awaiting review; the next cycle starts after the decision.
+A change to how the agent researches ships only when paired results on fresh cases with
+known answers show that it helps (gate.py, fullbench.py). "Not proven" keeps the old
+version. Repairs and simplifications must be no worse than the last proven version, so
+small losses cannot add up. After several unproven cycles the loop turns to removing text
+that earns nothing.
 
 Before every cycle a health check asks whether the last cycle and the latest research run
 worked. A new problem triggers a repair cycle (fixed once; a failed repair is escalated
 to the owner). Verification failures get one implementer fix pass; usage limits and
 timeouts pause and resume the cycle; a post-deploy smoke test rolls back a broken
-release immediately.
-This package is protected: improvement agents may not modify it.
+release immediately. This package is protected: improvement agents may not modify it.
 """
 
 from datetime import datetime, timezone
@@ -34,7 +37,7 @@ import time
 from urllib import request
 from urllib.error import URLError
 
-from selfimprove import guard, scorecard
+from selfimprove import cases, fullbench, gate, guard, outcomes, scorecard
 from selfimprove.guard import backend_is_codex, path_allowed  # protected rules
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -46,21 +49,17 @@ PROMPTS = Path(__file__).parent / 'prompts'
 VERSION_FILE = ROOT / 'src' / 'income_agent' / '__init__.py'
 
 SETTINGS = dict(
-    max_cycles_per_day=int(os.environ.get('IMPROVER_MAX_CYCLES_PER_DAY', 10)),
+    max_cycles_per_day=int(os.environ.get('IMPROVER_MAX_CYCLES_PER_DAY', 3)),
     min_minutes_between_cycles=int(os.environ.get('IMPROVER_MIN_MINUTES', 60)),
     review_timeout_hours=float(os.environ.get('IMPROVER_REVIEW_TIMEOUT_HOURS', 8)),
     poll_seconds=30,
     github_remote='origin',
 )
 UPDATE_STATE = DATA / 'supervisor_update.json'  # read by the protected launcher
-TIMEOUTS = {'plan': 2700, 'critique': 2100, 'implement': 3600, 'fix': 2400, 'review': 2100, 'judge': 1500}
-# Held-out benchmark (see docs/self-improvement-practices.md).
+TIMEOUTS = {'plan': 2700, 'critique': 2100, 'implement': 3600, 'fix': 2400, 'review': 2100}
 REQUESTS = DATA / 'owner-requests.md'  # owner's improvement requests (`./agent request`), outside git
-GOLDEN = DATA / 'eval' / 'golden.json'  # outside worktrees and git: cycles cannot see or edit it
-DEFAULT_GOLDEN = [61, 54, 62, 13, 55, 8]
-BENCH_TOLERANCE = 5.0     # composite points a candidate may lose before it is rejected
-SUSPICIOUS_JUMP = 15.0    # a bigger gain is flagged for the reviewer to scrutinise
-BENCH_TIMEOUT = 5400
+LEDGER = DATA / 'eval' / 'ledger.jsonl'  # results on the public case families, for planners
+IDLE_HOURS = 8  # without a new researched idea, start a cycle after this long anyway
 # Failures worth waiting out and resuming rather than repairing.
 TRANSIENT = re.compile(r'hit your .*limit|usage limit|rate.?limit|overloaded|\b529\b|timed out|'
                        r'connection (reset|refused|error)|network|quota|out of (credits|extra usage)|'
@@ -75,6 +74,15 @@ IMPROVE_MODE = """MODE: improvement. First read {cycle_dir}/health.md. If it lis
 improvement you choose MUST fix the most serious one's root cause; only when it reports
 no problems are you free to pick the most valuable research or analysis improvement."""
 DISCOVERY_FOCUS = 'focus:discovery'  # improvements.trigger of a discovery-focused improvement cycle
+SIMPLIFY_FOCUS = 'focus:simplify'
+STALLED_AFTER = 2  # unproven cycles in a row before one cycle removes text instead
+SIMPLIFY_MODE = """MODE: improvement, focus SIMPLIFY. First read {cycle_dir}/health.md; a listed problem
+comes first. Recent additions did not prove useful, and every research prompt has grown for
+weeks. REMOVE or merge instructions in src/income_agent/research.py (and the rule modules it
+uses) that no measured result supports: special cases for one product, repeated or
+conflicting rules, formats nothing reads. Keep the evidence and honesty rules. The change
+must shrink the prompts by at least 5% and is shipped only if quality on known-answer cases
+stays within a small margin of the last proven version. Add no new rules."""
 DISCOVERY_EVERY = 3  # one improvement cycle in this many focuses on how ideas are found
 DISCOVERY_MODE = """MODE: improvement, focus DISCOVERY (how the agent finds ideas). First read
 {cycle_dir}/health.md. If it lists problems (a failed cycle, failed/blocked/stuck research
@@ -114,12 +122,13 @@ IMPROVEMENTS_SCHEMA = """
         review TEXT NOT NULL DEFAULT '', decision TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
         commit_sha TEXT NOT NULL DEFAULT '', started_at REAL NOT NULL, deployed_at REAL,
         reviewed_at REAL, updated_at REAL NOT NULL, kind TEXT NOT NULL DEFAULT 'improve',
-        trigger TEXT NOT NULL DEFAULT '', retry_after REAL);
+        trigger TEXT NOT NULL DEFAULT '', retry_after REAL,
+        evidence TEXT NOT NULL DEFAULT '');
 """
 
 
 IMPROVEMENTS_COLUMNS = (('kind', "TEXT NOT NULL DEFAULT 'improve'"), ('trigger', "TEXT NOT NULL DEFAULT ''"),
-                        ('retry_after', 'REAL'))
+                        ('retry_after', 'REAL'), ('evidence', "TEXT NOT NULL DEFAULT ''"))
 
 
 def migrate_improvements(db):
@@ -320,43 +329,12 @@ def idea_run_markdown(db, idea_id):
     return '\n'.join(out)
 
 
-class BenchRegression(RuntimeError):
-    """The candidate scored worse than the live version on the held-out benchmark."""
-
-
-def golden_ids():
-    try:
-        ids = json.loads(GOLDEN.read_text())['ids']
-    except (OSError, ValueError, KeyError):
-        GOLDEN.parent.mkdir(parents=True, exist_ok=True)
-        GOLDEN.write_text(json.dumps({'ids': DEFAULT_GOLDEN, 'note': 'Reference ideas for the held-out '
-                                      'quality check. Owner-maintained; refresh every few months.'}, indent=1))
-        ids = DEFAULT_GOLDEN
-    return [int(i) for i in ids]
-
-
-def run_bench(tree, ids, out):
-    """Run the protected benchmark (live copy) against the agent code in `tree`."""
-    env = os.environ.copy()
-    env['PYTHONPATH'] = str(ROOT)  # the runner itself; income_agent comes from --src
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.unlink(missing_ok=True)
-    cmd = [sys.executable, '-m', 'selfimprove.bench', '--src', str(Path(tree) / 'src'),
-           '--config', str(Path(tree) / 'config' / 'agent.toml'), '--db', str(DB_PATH),
-           '--ids', ','.join(str(i) for i in ids), '--out', str(out)]
-    try:
-        result = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, timeout=BENCH_TIMEOUT)
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(f'quality check timed out after {BENCH_TIMEOUT // 60} min') from exc
-    data = json.loads(out.read_text()) if out.exists() else {}
-    if 'crash' in data or result.returncode or not data:
-        raise RuntimeError('quality check could not run the summary stage: '
-                           + (data.get('crash') or result.stderr or 'no output')[-600:])
-    return {int(k): v for k, v in data.items()}
+class NotProven(RuntimeError):
+    """The known-answer check did not show that the candidate is better."""
 
 
 def quality_evidence(db, imp, cycle_dir):
-    """Held-out benchmark result and live scorecard means for the release reviewer."""
+    """Known-answer result and live scorecard means for the release reviewer."""
     out = ['## Quality evidence']
     bench = cycle_dir / 'bench.md'
     if bench.exists():
@@ -371,6 +349,79 @@ def quality_evidence(db, imp, cycle_dir):
     except sqlite3.OperationalError:
         pass
     return '\n\n'.join(out)
+
+
+def anchor(db, version):
+    """The last version that proved itself; repairs and simplifications are measured against it.
+
+    Starts as the version that is live when the first cycle asks."""
+    row = db.execute("SELECT value FROM controls WHERE key='quality_anchor'").fetchone()
+    if row:
+        return row[0].split(',')[0]
+    set_anchor(db, version)
+    return version
+
+
+def set_anchor(db, version):
+    """Remember a proven version in front of the earlier ones, so a rollback can return to them."""
+    row = db.execute("SELECT value FROM controls WHERE key='quality_anchor'").fetchone()
+    proven = [version] + [v for v in (row[0].split(',') if row else []) if v != version]
+    db.execute("INSERT OR REPLACE INTO controls(key,value) VALUES('quality_anchor',?)", (','.join(proven[:20]),))
+    db.commit()
+
+
+def drop_anchor(db, version):
+    """A rolled-back version no longer counts as proven."""
+    row = db.execute("SELECT value FROM controls WHERE key='quality_anchor'").fetchone()
+    left = [v for v in (row[0].split(',') if row else []) if v != version]
+    if row and left:
+        db.execute("UPDATE controls SET value=? WHERE key='quality_anchor'", (','.join(left),))
+        db.commit()
+
+
+def write_ledger(version, tag, records):
+    """Append results on public families; private ones never reach a place planners can read."""
+    LEDGER.parent.mkdir(parents=True, exist_ok=True)
+    with LEDGER.open('a') as f:
+        for r in records.values():
+            if r['kind'] == 'discovery' or r['family'] in cases.FAMILIES:
+                f.write(json.dumps({'version': version, 'tag': tag, 'at': round(time.time()),
+                                    **{k: r[k] for k in ('family', 'id', 'score', 'failed', 'calls')}}) + '\n')
+
+
+def evidence_markdown(db, version):
+    """What the measurements say, for the planner: repeated failures first, then outcomes."""
+    out = ['# Measured evidence', '',
+           f'Last proven version: v{anchor(db, version)}. Cases are invented products with known answers '
+           '(public families: selfimprove/cases.py). Your change is tested on fresh numbers and also on private '
+           'families you cannot see, so fix the general cause, never one case.', '',
+           '## Failures of the live agent, by case family and check']
+    rows = []
+    if LEDGER.exists():
+        rows = [json.loads(line) for line in LEDGER.read_text().splitlines()[-2000:] if line.strip()]
+    live = {}
+    for r in rows:
+        if r['version'] == version:
+            live.setdefault(r['family'], {})[r['id']] = r
+    if not live:
+        out.append(f'No measurements of v{version} yet.')
+    for family, items in sorted(live.items()):
+        records = list(items.values())
+        counts = {}
+        for r in records:
+            for name in r['failed']:
+                name = re.sub(r'\S+ (?=[^:]*\()|\(\w{5}\)|\(score [^)]*\)', '', name) if family == 'discovery' else name
+                counts.setdefault(name.strip(), set()).add(r['id'])
+        out.append(f'\n### {family}: average {sum(r["score"] for r in records) / len(records):.2f} over '
+                   f'{len(records)} case(s)')
+        for name, ids in sorted(counts.items(), key=lambda kv: -len(kv[1]))[:10]:
+            pattern = '' if len(ids) > 1 else ' (one case only: may be chance)'
+            out.append(f'- failed in {len(ids)} of {len(records)}: {name}{pattern}')
+    out += ['', '## Earlier attempts and what they measured']
+    tried = db.execute("""SELECT id,status,headline,evidence FROM improvements WHERE evidence!=''
+        ORDER BY id DESC LIMIT 20""").fetchall()
+    out += [f'- Cycle {r["id"]} ({r["status"]}): {r["headline"]}: {r["evidence"]}' for r in tried] or ['None yet.']
+    return '\n'.join(out + ['', outcomes.markdown(db)])
 
 
 def owner_requests_markdown(path=None):
@@ -473,13 +524,19 @@ def discovery_markdown(db, now=None, days=14):
 
 
 def choose_focus(db):
-    """'discovery' for one improvement cycle in DISCOVERY_EVERY, else 'research'.
+    """Focus of the next improvement cycle: 'simplify', 'discovery' or 'research'.
 
     Counts only improvement cycles that ran (base_version set; repairs and escalation
-    notes do not count); a failed or rejected discovery cycle still counts as one."""
-    rows = db.execute("""SELECT trigger FROM improvements WHERE kind='improve'
-        AND COALESCE(base_version,'')!='' ORDER BY id DESC LIMIT ?""", (DISCOVERY_EVERY - 1,)).fetchall()
-    if len(rows) == DISCOVERY_EVERY - 1 and all(r['trigger'] != DISCOVERY_FOCUS for r in rows):
+    notes do not count). After STALLED_AFTER unproven cycles in a row the next one removes
+    text; otherwise one cycle in DISCOVERY_EVERY works on how ideas are found."""
+    rows = db.execute("""SELECT trigger,status FROM improvements WHERE kind='improve'
+        AND COALESCE(base_version,'')!='' ORDER BY id DESC LIMIT 10""").fetchall()
+    recent = rows[:STALLED_AFTER]
+    if len(recent) == STALLED_AFTER and all(r['status'] == 'rejected' and r['trigger'] != SIMPLIFY_FOCUS
+                                            for r in recent):
+        return 'simplify'
+    last = rows[:DISCOVERY_EVERY - 1]
+    if len(last) == DISCOVERY_EVERY - 1 and all(r['trigger'] != DISCOVERY_FOCUS for r in last):
         return 'discovery'
     return 'research'
 
@@ -508,18 +565,19 @@ def weekly_digest(db, now):
              'Cycles: ' + (', '.join(f'{n} {s}' for s, n in sorted(counts.items())) or 'none')]
     shipped = [r for r in rows if r['version'] and r['status'] in ('kept', 'deployed', 'rolled_back')]
     for r in shipped:
-        lines.append(f'• v{r["version"]} {r["status"]}: {r["headline"]}')
+        lines.append(f'• v{r["version"]} {r["status"]}: {r["headline"]}'
+                     + (f' [{r["evidence"]}]' if r['evidence'] else ' [no quality claim]'))
+    unproven = sum(1 for r in rows if r['status'] == 'rejected' and r['evidence'])
+    if unproven:
+        lines.append(f'Tested but not proven better, so not shipped: {unproven}')
     try:
         trend = db.execute("""SELECT version, round(avg(composite),1), count(*) FROM quality_scores
             WHERE source='live' AND at>=? GROUP BY version ORDER BY max(at)""", (since - 7 * 24 * 3600,)).fetchall()
         if trend:
-            lines += ['', 'Research quality (live scorecard, 0-100):']
+            lines += ['', 'Report completeness (live scorecard, 0-100; not a measure of being right):']
             lines += [f'• v{v}: {m} over {n} idea(s)' for v, m, n in trend]
     except sqlite3.OperationalError:
         pass
-    flagged = [r for r in rows if 'SUSPICIOUS' in (r['review'] or '') + (r['summary'] or '')]
-    if flagged:
-        lines.append(f'Flagged for a closer look: {len(flagged)} cycle(s) with a suspicious score jump')
     lines += ['', 'Details: dashboard → Improvements; method: docs/self-improvement-practices.md']
     return '\n'.join(lines)
 
@@ -533,11 +591,11 @@ def history_markdown(db):
     if lessons:
         out += ['', lessons]
     for r in rows:
-        focus = ' · focus: discovery' if r['trigger'] == DISCOVERY_FOCUS else ''
+        focus = f' · {r["trigger"].replace(":", ": ")}' if r['trigger'].startswith('focus:') else ''
         out += ['', f'## Cycle {r["id"]} · v{r["version"] or "-"} · {r["status"]}{focus}',
                 f'Headline: {r["headline"] or "-"}', f'Changes: {", ".join(json.loads(r["changes"]))}',
                 f'Expected effect: {r["expected_effect"]}', f'Error: {r["error"]}' if r['error'] else '',
-                f'Review decision: {r["decision"]}', (r['review'] or '')[-1500:]]
+                f'Measured: {r["evidence"]}' if r['evidence'] else '', f'Review decision: {r["decision"]}', (r['review'] or '')[-1500:]]
     return '\n'.join(out)
 
 
@@ -610,7 +668,7 @@ def render(name, **values):
 
 # Critic, release reviewer and benchmark judge use Claude, a different model family from
 # the Codex planner/implementer, because LLM judges favour their own generations.
-JUDGE_ROLES = {'critique', 'review', 'judge'}
+JUDGE_ROLES = {'critique', 'review'}
 USAGE_LIMIT = re.compile(r"hit your .*limit|usage limit|rate.?limit|out of (credits|extra usage)|quota", re.I)
 CLAUDE_PAUSE_MINUTES = 60
 FALLBACK = {'claude_blocked_until': 0.0}
@@ -632,7 +690,7 @@ def claude_reset_time(message, now=None):
 
 
 def run_agent(role, prompt, cwd, tools, cycle_dir, edit_root=None):
-    """Codex plans and implements; Claude judges (critique, review, benchmark judge)."""
+    """Codex plans and implements; Claude judges (critique, review)."""
     if role in JUDGE_ROLES and shutil.which('claude') and time.time() >= FALLBACK['claude_blocked_until']:
         try:
             return run_claude(role, prompt, cwd, cycle_dir)
@@ -658,7 +716,7 @@ def run_claude(role, prompt, cwd, cycle_dir):
     allowed = [f'Read(/{ROOT}/**)', 'Glob', 'Grep', 'WebSearch', 'WebFetch',
                'Bash(git log:*)', 'Bash(git show:*)', 'Bash(git diff:*)']
     cmd = ['claude', '-p', '--output-format', 'json', '--allowedTools', *allowed,
-           '--disallowedTools', 'Edit', 'Write', 'Bash(git push:*)', 'Bash(rm:*)', 'Bash(curl:*)']
+           '--disallowedTools', f'Read(/{cases.PRIVATE_DIR}/**)', 'Edit', 'Write', 'Bash(git push:*)', 'Bash(rm:*)', 'Bash(curl:*)']
     log(f'claude {role} started')
     try:
         result = subprocess.run(cmd, input=prompt, cwd=cwd, capture_output=True, text=True,
@@ -727,7 +785,13 @@ def run_codex(role, prompt, cwd, cycle_dir, edit_root=None):
     model = os.environ.get('CODEX_MODEL', '').strip()
     if model:
         cmd += ['-m', model]
-    cmd += ['--sandbox', 'workspace-write' if edit_root else 'read-only', '-C', str(cwd),
+    effort = os.environ.get('IMPROVER_EFFORT', 'high').strip()  # the CLI default is no reasoning at all
+    if effort:
+        cmd += ['-c', f'model_reasoning_effort="{effort}"']
+    # A permission profile instead of --sandbox: it can also deny reading the private test cases.
+    profile = json.dumps(':workspace' if edit_root else ':read-only')
+    cmd += ['-C', str(cwd), '-c', 'default_permissions="improver"',
+            '-c', f'permissions.improver={{extends={profile},filesystem={{{json.dumps(str(cases.PRIVATE_DIR))}="deny"}}}}',
             '-c', 'web_search="live"',
             '-c', 'shell_environment_policy.ignore_default_excludes=false', '-o', str(out_file), '-']
     key = os.environ.get('OPENAI_API_KEY', '').strip()
@@ -780,6 +844,7 @@ class Supervisor:
         try:
             self.score_live(db)
             self.maybe_weekly_digest(db)
+            self.maybe_outcomes(db)
         except Exception as exc:  # noqa: BLE001 - reporting must never stop the loop
             log(f'scorecard/digest error: {exc}')
         try:
@@ -860,11 +925,15 @@ class Supervisor:
             idea = db.execute("""SELECT id FROM ideas WHERE status='complete' AND id NOT IN
                 (SELECT evaluated_idea_id FROM improvements WHERE evaluated_idea_id IS NOT NULL)
                 ORDER BY completed_at DESC LIMIT 1""").fetchone()
+            if not idea and self.capacity(db, IDLE_HOURS * 60):
+                # The known-answer cases are evidence enough when no new idea was researched.
+                idea = db.execute("""SELECT id FROM ideas WHERE status='complete'
+                    ORDER BY completed_at DESC LIMIT 1""").fetchone()
         except sqlite3.OperationalError:
             return None
         if not idea:
             return None
-        trigger = DISCOVERY_FOCUS if choose_focus(db) == 'discovery' else ''
+        trigger = {'discovery': DISCOVERY_FOCUS, 'simplify': SIMPLIFY_FOCUS}.get(choose_focus(db), '')
         return (self.run_cycle, idea['id'], None, 'improve', trigger)
 
     def review_job(self, db, pending):
@@ -916,12 +985,14 @@ class Supervisor:
                 (cycle_dir / 'history.md').write_text(history_markdown(db))
                 (cycle_dir / 'requests.md').write_text(owner_requests_markdown())
                 (cycle_dir / 'discovery.md').write_text(discovery_markdown(db))
+                (cycle_dir / 'evidence.md').write_text(evidence_markdown(db, version))
             if not (cycle_dir / 'health.md').exists():
                 if health is None:
                     health = health_report(db, self.children.crashes)[1]
                 (cycle_dir / 'health.md').write_text(health)
             mode = (REPAIR_MODE.format(trigger=trigger, cycle_dir=cycle_dir) if kind == 'repair'
                     else DISCOVERY_MODE.format(cycle_dir=cycle_dir) if trigger == DISCOVERY_FOCUS
+                    else SIMPLIFY_MODE.format(cycle_dir=cycle_dir) if trigger == SIMPLIFY_FOCUS
                     else IMPROVE_MODE.format(cycle_dir=cycle_dir))
             values = dict(cycle_id=imp, version=version, cycle_dir=cycle_dir, next_version=target, mode=mode)
 
@@ -994,8 +1065,13 @@ class Supervisor:
                 final += '\n\n## Fix after verification failure\n' + fix
                 update(db, imp, step='verifying', final_plan=final)
                 meta = self.verify(worktree, target)
-            update(db, imp, step='quality check')
-            meta['quality'] = self.bench_gate(db, imp, worktree, meta['paths'], cycle_dir, version)
+            update(db, imp, step='quality check', headline=meta['headline'], summary=meta.get('summary', ''),
+                   changes=json.dumps(meta['changes']), expected_effect=meta.get('expected_effect', ''))
+            route = 'repair' if kind == 'repair' else 'simplify' if trigger == SIMPLIFY_FOCUS else 'improve'
+            target_kind = ('discovery' if trigger == DISCOVERY_FOCUS
+                           or re.search(r'MEASURED BY:\W*DISCOVERY', plan) else 'analysis')
+            meta['quality'], proven = self.bench_gate(db, imp, worktree, meta['paths'], cycle_dir, version, route,
+                                                      target_kind)
             self.write_doc(worktree, target, version, meta, plan, critique, final)
             git('add', '-A', cwd=worktree)
             git('commit', '-q', '-m', f'v{target}: {meta["headline"]}\n\n' + '\n'.join(
@@ -1020,6 +1096,8 @@ class Supervisor:
                    headline=meta['headline'], summary=meta.get('summary', ''),
                    changes=json.dumps(meta['changes']), expected_effect=meta.get('expected_effect', ''),
                    commit_sha=sha, deployed_at=time.time())
+            if proven:
+                set_anchor(db, target)
             record_event(db, 'deploy', f'Agent v{target} deployed: {meta["headline"]}')
             if trigger == DISCOVERY_FOCUS:  # evidence for the release review: one discovery run now
                 db.execute("INSERT OR REPLACE INTO controls(key,value) VALUES('discover_requested','true')")
@@ -1046,9 +1124,9 @@ class Supervisor:
                                                     'at': time.time()}))
                 record_event(db, 'deploy', f'Supervisor updated itself in v{target}; restarting it')
                 self.restart_requested = True
-        except BenchRegression as exc:
+        except NotProven as exc:
             update(db, imp, status='rejected', step='', error=str(exc)[:1000])
-            record_event(db, 'improve', f'Cycle {imp} rejected by the held-out quality check: {str(exc)[:200]}')
+            record_event(db, 'improve', f'Cycle {imp} not shipped: {str(exc)[:240]}')
             return
         except Exception as exc:  # noqa: BLE001
             message = str(exc)
@@ -1098,6 +1176,8 @@ class Supervisor:
         new_cfg = (worktree / 'config' / 'agent.toml').read_text()
         if not backend_is_codex(new_cfg):
             raise VerifyError('runtime.backend must remain codex')
+        if guard.model_settings(new_cfg) != guard.model_settings(live_cfg):
+            raise VerifyError('Only the owner changes the model or its reasoning effort')
         git('add', '-A', '--intent-to-add', cwd=worktree)  # new files show up in the diff
         diff = git('diff', 'HEAD', '--', '.', ':(exclude).improvement.json', cwd=worktree)
         deleted = git('diff', 'HEAD', '--name-only', '--diff-filter=D', cwd=worktree).split()
@@ -1115,108 +1195,38 @@ class Supervisor:
         meta_path.unlink()
         return meta
 
-    # ---- held-out quality check
-    def bench_gate(self, db, imp, worktree, paths, cycle_dir, version):
-        """Re-run the summary stage of the reference ideas on the candidate; reject regressions."""
-        if not any(p.startswith(('src/income_agent/', 'config/')) for p in paths):
-            note = 'Skipped: the change does not touch the research agent.'
+    # ---- known-answer check
+    def bench_gate(self, db, imp, worktree, paths, cycle_dir, version, route, kind):
+        """Returns (text for the release notes, proven better?); raises NotProven to drop the candidate."""
+        if not guard.changes_research(paths):
+            note = 'No quality claim: the change does not touch how the agent finds or analyses ideas.'
             (cycle_dir / 'bench.md').write_text(f'# Quality check\n\n{note}\n')
-            return note
-        ids = golden_ids()
-        base_reports = self.baseline_reports(db, version, ids)
-        base = {i: r for i, r in self.score_reports(db, base_reports, version, None, 'baseline',
-                                                    record=False).items() if r['composite'] > 0}
-        if not base:
-            note = 'Skipped: the live version could not produce baseline summaries.'
-            (cycle_dir / 'bench.md').write_text(f'# Quality check\n\n{note}\n')
-            return note
-        cand_reports = run_bench(worktree, ids, cycle_dir / 'bench_candidate.json')
-        cand = self.score_reports(db, cand_reports, f'cycle-{imp}', imp, 'candidate')
-        common = sorted(base)
-        mb = scorecard.mean([base[i] for i in common])
-        mc = scorecard.mean([cand[i] for i in common])
-        if mc < mb - BENCH_TOLERANCE:
-            log(f'quality check: {mb} -> {mc}; re-running the candidate once (model output varies)')
-            again = self.score_reports(db, run_bench(worktree, ids, cycle_dir / 'bench_candidate_rerun.json'),
-                                       f'cycle-{imp}', imp, 'candidate-rerun')
-            for i in common:
-                cand[i] = dict(cand[i], composite=round((cand[i]['composite'] + again[i]['composite']) / 2, 1))
-            mc = scorecard.mean([cand[i] for i in common])
-        rows = ['| Idea | Live | Candidate | Verdict live → candidate |', '|---|---|---|---|']
-        for i in common:
-            rows.append(f'| {i} | {base[i]["composite"]} | {cand[i]["composite"]} | '
-                        f'{base_reports[i].get("verdict", "?")} → {cand_reports.get(i, {}).get("verdict", "?")} |')
-        flags = []
-        if mc - mb > SUSPICIOUS_JUMP:
-            flags.append(f'SUSPICIOUS JUMP of {round(mc - mb, 1)} points: check for gaming before keeping it.')
-        summary = f'Quality check on {len(common)} reference ideas: {mb} → {mc}'
-        judged = ''
-        if mc >= mb - BENCH_TOLERANCE:
-            try:
-                judged = self.judge(cycle_dir, base_reports, cand_reports)
-            except Exception as exc:  # noqa: BLE001 - the judge is advisory
-                judged = f'Judge unavailable: {str(exc)[:200]}'
-        (cycle_dir / 'bench.md').write_text('\n\n'.join(
-            ['# Quality check (held-out benchmark)', summary, '\n'.join(rows), *flags,
-             '## Independent judge\n' + (judged or 'Not run.')]))
-        if mc < mb - BENCH_TOLERANCE:
-            raise BenchRegression(f'{summary} (more than {BENCH_TOLERANCE} points worse); see {cycle_dir}/bench.md')
-        record_event(db, 'improve', f'Cycle {imp}: {summary}' + (f' · {flags[0]}' if flags else ''))
-        return summary + (f'\n\n{judged.splitlines()[0]}' if judged else '') + ''.join(f'\n\n{f}' for f in flags)
-
-    def baseline_reports(self, db, version, ids):
-        """Reports from the live code, cached per version (one model call per reference idea)."""
-        cache = DATA / 'eval' / f'baseline-v{version}.json'
-        cached = {}
-        if cache.exists():
-            cached = {int(k): v for k, v in json.loads(cache.read_text()).items()}
-        missing = [i for i in ids if i not in cached or 'error' in cached[i]]
-        if missing:
-            log(f'quality check: building the v{version} baseline for {len(missing)} reference ideas')
-            fresh = run_bench(ROOT, missing, DATA / 'eval' / f'baseline-v{version}.tmp.json')
-            cached.update(fresh)
-            cache.write_text(json.dumps({str(k): v for k, v in cached.items()}))
-            self.score_reports(db, fresh, version, None, 'baseline')
-        return {i: cached[i] for i in ids if i in cached}
-
-    def score_reports(self, db, reports, version, imp, tag, record=True):
-        results = {}
-        for i, report in reports.items():
-            if 'error' in report:
-                result = {'composite': 0.0, 'valid': False, 'error': str(report['error'])[:300]}
-            else:
-                result = scorecard.score_report(report, scorecard.notes_text(db, i))
-            if record:
-                scorecard.record(db, i, version, 'bench', result, imp, tag)
-            results[i] = result
-        return results
-
-    def judge(self, cycle_dir, base_reports, cand_reports):
-        """Pairwise comparison by an independent model, in random order (advisory)."""
-        items, order = [], {}
-        for i in sorted(set(base_reports) & set(cand_reports)):
-            if 'error' in base_reports[i] or 'error' in cand_reports[i]:
-                continue
-            new_is_a = random.random() < 0.5
-            pair = (cand_reports[i], base_reports[i]) if new_is_a else (base_reports[i], cand_reports[i])
-            for label, report in zip('AB', pair):
-                slim = {k: v for k, v in report.items() if k not in ('metrics', 'key_figures')}
-                (cycle_dir / f'judge_{i}_{label}.json').write_text(json.dumps(slim, indent=1))
-            items.append(str(i))
-            order[i] = 'A' if new_is_a else 'B'
-        if not items:
-            return ''
-        text = run_agent('judge', scorecard.JUDGE_PROMPT.format(cycle_dir=cycle_dir, items=', '.join(items)),
-                         ROOT, [], cycle_dir)
-        wins = {'candidate': 0, 'live': 0, 'tie': 0}
-        for idea, pick in re.findall(r'IDEA\s+(\d+):\s*(A|B|TIE)', text):
-            if int(idea) not in order:
-                continue
-            key = 'tie' if pick == 'TIE' else ('candidate' if pick == order[int(idea)] else 'live')
-            wins[key] += 1
-        judge_name = 'Codex (same family)' if SAME_FAMILY_NOTE in text else 'Claude'
-        return (f'Judge ({judge_name}, random order): candidate better {wins["candidate"]}, '
-                f'live better {wins["live"]}, tie {wins["tie"]}\n\n{text}')
+            return note, False
+        proven = anchor(db, version)
+        base_version = version if route == 'improve' else proven
+        base_tree = ROOT
+        if base_version != version:
+            base_tree = WORKTREES / f'anchor-{imp:04d}'
+            git('worktree', 'remove', '--force', str(base_tree), check=False)
+            git('worktree', 'add', '--detach', str(base_tree), f'v{base_version}')
+        try:
+            decision, base, cand = fullbench.acceptance(
+                base_tree, worktree, kind, route, cases.PRIVATE_DIR / 'runs' / f'cycle-{imp:04d}', log=log)
+        finally:
+            if base_tree != ROOT:
+                git('worktree', 'remove', '--force', str(base_tree), check=False)
+        private = cases.private_module()
+        hidden = set(private.FAMILIES) if private else set()
+        (cycle_dir / 'bench.md').write_text(gate.markdown(base, cand, decision, hidden)
+                                            + ('' if private else '\n\nWarning: no private case families found.'))
+        write_ledger(base_version, 'base', base)
+        line = f'{gate.headline(decision)} vs v{base_version}'
+        update(db, imp, evidence=line)
+        if not decision['accept']:
+            raise NotProven(f'{line}. ' + '; '.join(decision['reasons']))
+        write_ledger(next_version(db), 'candidate', cand)
+        record_event(db, 'improve', f'Cycle {imp}: {line}')
+        return line, route == 'improve'
 
     def score_live(self, db):
         """Score every newly completed research run (deterministic, no model calls)."""
@@ -1241,6 +1251,16 @@ class Supervisor:
         text = weekly_digest(db, time.time())
         telegram(text)
         return text
+
+    def maybe_outcomes(self, db):
+        """Once a day: what did the prices of researched ideas do afterwards (no model calls)."""
+        today = datetime.now().date().isoformat()
+        row = db.execute("SELECT value FROM controls WHERE key='outcomes_day'").fetchone()
+        if row and row[0] == today:
+            return 0
+        db.execute("INSERT OR REPLACE INTO controls(key,value) VALUES('outcomes_day',?)", (today,))
+        db.commit()
+        return outcomes.record_due(db, log=log)
 
     def smoke_test(self, db, since):
         """Right after a deploy: both processes stay up and the worker completes a loop."""
@@ -1331,6 +1351,9 @@ class Supervisor:
     def rollback(self, imp):
         if git('status', '--porcelain', '--untracked-files=no'):
             raise RuntimeError('Live working tree has uncommitted changes; cannot roll back safely')
+        db = db_connect()
+        drop_anchor(db, imp['version'])
+        db.close()
         touched = git('diff', '--name-only', f'{imp["commit_sha"]}^', imp['commit_sha'], check=False).split()
         git('revert', '--no-edit', imp['commit_sha'])
         git('commit', '--amend', '-q', '-m',

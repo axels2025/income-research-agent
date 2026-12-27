@@ -13,6 +13,10 @@ In DISCOVERY mode the plan must improve how ideas are found or selected; judge w
 widens where the agent looks (open-minded, not just more of the same) and whether the next
 discovery run can show the effect.
 
+Read {cycle_dir}/evidence.md too. REJECT a plan that adds a rule for one product or a rare
+case, only adds text without a measured failure behind it, or repeats an attempt that was
+measured as not better: testing it is expensive and it will not pass.
+
 Check first: does the plan's DIAGNOSIS match the evidence in health.md, and does the plan
 fix the root cause rather than a symptom? Then: is this the highest-value improvement for the agent? Will it measurably improve
 how the agent operates or the quality of idea research/analysis? Is it feasible within

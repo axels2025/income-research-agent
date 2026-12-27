@@ -19,19 +19,10 @@ weak ideas is worth little.
 One focused, testable improvement per cycle beats several vague ones.
 
 Hard boundaries (enforced automatically; violating them discards the cycle):
-- Only these paths may change: src/income_agent/**, tests/**, config/agent.toml,
-  docs/**, README.md, and the supervisor itself: selfimprove/loop.py,
-  selfimprove/test_loop.py, selfimprove/prompts/**. You may fix and improve the
-  self-improvement loop like any other part of the agent.
-- Protected core, never changed: selfimprove/guard.py (the path and backend rules),
-  selfimprove/launcher.py, selfimprove/test_guard.py, scripts/**, agent, improver,
-  Makefile, AGENTS.md, .gitignore, and runtime.backend in config/agent.toml (it must
-  remain "codex"). selfimprove/loop.py must keep using guard.path_allowed and
-  guard.backend_is_codex in verify, and keep returning guard.RESTART_EXIT_CODE when it
-  changed itself; the protected tests check this.
-- A change to selfimprove/ restarts the supervisor on the new code after deploy. If the
-  new supervisor fails its tests or exits within 30 minutes, the launcher reverts it
-  automatically, so add tests in selfimprove/test_loop.py for supervisor changes.
+- Only these paths may change: src/income_agent/**, tests/**, config/agent.toml, docs/**,
+  README.md. Everything in selfimprove/ is protected, as are scripts/**, agent, improver,
+  Makefile, AGENTS.md, .gitignore and, in config/agent.toml, runtime.backend, model and
+  reasoning_effort. Report faults there with DIAGNOSIS: SUPERVISOR.
 - Standard library only. The OpenAI API key comes from OPENAI_API_KEY and is passed to
   Codex as CODEX_API_KEY; no secrets in code/config/prompts. No trading, broker
   connections or spending. Render untrusted text with textContent.
@@ -44,15 +35,19 @@ Quality gates (automatic, protected; see docs/self-improvement-practices.md):
   assertions overall, drops the research prompts' evidence rules ("Never invent",
   "write \"unknown\"", "worst cases", "Cite sources by URL", "never estimate", ...), or
   changes more than 800 lines outside docs/. Keep each cycle small and focused.
-- Held-out quality check: after the tests pass, the executive-summary stage of fixed
-  reference ideas is re-run on your code and scored by a protected scorecard (key
-  figures filled AND present in the research notes, primary sources, unknowns,
-  completeness). More than 5 points worse than the live version rejects the cycle; an
-  unusually large gain is flagged for scrutiny. Improve the research genuinely: filling
-  fields with numbers the notes do not contain scores nothing.
-- The benchmark drives the agent through a stable interface; keep these working:
-  income_agent.settings.load_settings, income_agent.state.open_db / enqueue / claim,
-  income_agent.runtime.Worker(db, config, reports_dir, backend, fetcher, notifier).run_task,
-  and the 'summarize' task kind.
-- An independent model (Claude) critiques your plan, reviews the release and judges the
-  benchmark pairs. Write for a sceptical reviewer.
+- Known-answer check: a change to how the agent finds or analyses ideas is shipped only if
+  it is PROVEN better. Old and new version process the same fresh, invented products whose
+  right answers are known (true recurring yield, cash rate, defensible verdicts, planted
+  traps, and good products that deserve a yes). The paired difference must be positive and
+  unlikely to be chance, twice. "Not proven" keeps the old version; most ideas fail this,
+  which is fine. Numbers change every time and some case families are private.
+- Prompt growth must be paid for by measured gain (about +1% text per +0.01 score).
+  Prefer replacing or shortening text to adding a rule. A rule for one product, or one that
+  few ideas trigger, cannot be proven and will be dropped: do not propose it.
+- Agent code must not detect or mention the check; that rejects the cycle.
+- Dashboard, notification, docs and command-line changes need passing tests only.
+- The check drives the agent through a stable interface; keep it working:
+  income_agent.settings.load_settings, income_agent.state.open_db / enqueue / claim /
+  upsert_idea, income_agent.runtime.Worker(db, config, reports_dir, backend, fetcher,
+  notifier).run_task / enqueue_step, and the task kinds discover, research and summarize.
+- An independent model (Claude) critiques your plan and reviews the release.

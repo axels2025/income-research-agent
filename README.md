@@ -3,9 +3,8 @@
 An autonomous research agent that looks for **monthly and quarterly income streams**
 (investments, trading systems and other financial ideas), researches **one idea at a time
 in depth**, writes an honest **executive summary**, and shows everything on a live local
-dashboard. It also **improves itself**: after each research run, AI agents evaluate the
-work, plan one improvement, implement and test it, and deploy it only if it passes
-automatic quality gates and an independent review.
+dashboard. It also **improves itself**: AI agents plan one improvement, build it, and ship it
+only if a test with known answers proves that the new version is better than the old one.
 
 > **Research, not financial advice.** Income Desk never trades, connects to a broker or
 > spends money. It reads public web content and calls AI models. Every report is
@@ -29,7 +28,8 @@ ideas and test them the way a sceptical analyst would:
   researched first and shown at the top, as the safe alternative every idea has to beat.
 - **Notify** you on Telegram only when an idea is worth a look (PURSUE or PILOT), plus a
   daily digest.
-- **Get better over time** through reviewed self-improvement cycles.
+- **Get better over time** through self-improvement cycles that must prove each gain
+  ([docs/self-improvement-practices.md](docs/self-improvement-practices.md)).
 
 ## How it works
 
@@ -85,11 +85,11 @@ leave the deadline unchanged. A successful request does not prove page retrieval
              ▼                 ▼                          ▼
      ./agent worker     ./agent dashboard        improvement cycles
      (research queue)   (http://127.0.0.1:8767)  plan → critique → implement →
-             │                 │                  verify → quality check → deploy
+             │                 │                  verify → prove → deploy        
              ▼                 ▼                  → release review
         data/agent.sqlite3  (ideas, notes, tasks, events, improvements, quality scores)
              │
-   Codex CLI (research + web search)   Claude Code (critic, reviewer, judge)
+   Codex CLI (research + web search)   Claude Code (critic, reviewer)      
    Google News RSS                     Telegram Bot API          GitHub (origin)     
 ```
 
@@ -100,11 +100,10 @@ leave the deadline unchanged. A successful request does not prove page retrieval
   web page with narrow controls. Untrusted text is rendered with `textContent` only.
 - **Supervisor** (`selfimprove/loop.py`): keeps the worker and dashboard running and runs
   the self-improvement cycles in git worktrees.
-- **Protected core** (`selfimprove/guard.py`, `launcher.py`, `scorecard.py`, `bench.py`,
-  `test_guard.py`, `scripts/`, `agent`, `improver`, `Makefile`, `AGENTS.md`, `.gitignore`,
-  `.git*`): the rules and checks the cycles are judged by. Cycles cannot change these
-  files. They can change everything else in `src/`, `tests/`, `docs/`, `config/agent.toml`,
-  `README.md` and the supervisor, so expect automated commits to those.
+- **Protected core** (`selfimprove/`, `scripts/`, `agent`, `improver`, `Makefile`,
+  `AGENTS.md`, `.gitignore`, `.git*`): the loop and the checks that cycles are judged by.
+  Cycles cannot change these files, nor the model settings. They can change `src/`, `tests/`,
+  `docs/`, `config/agent.toml` and `README.md`, so expect automated commits to those.
 
 ### Project map
 
@@ -121,7 +120,10 @@ leave the deadline unchanged. A successful request does not prove page retrieval
 | `src/income_agent/cli.py`, `settings.py` | Commands and configuration validation |
 | `selfimprove/loop.py`, `prompts/` | Supervisor and the agents' instructions |
 | `selfimprove/guard.py` | Protected rules: allowed paths, backend, integrity checks |
-| `selfimprove/scorecard.py`, `bench.py` | Protected quality scorecard and held-out benchmark |
+| `selfimprove/cases.py`, `fullbench.py` | Invented products with known answers; runs the whole agent on them |
+| `selfimprove/gate.py` | The ship decision: paired statistics, trap and prompt-growth limits |
+| `selfimprove/outcomes.py` | What prices and payouts did after each verdict (30 to 365 days) |
+| `selfimprove/scorecard.py` | Completeness score of live reports (monitoring only) |
 | `selfimprove/launcher.py` | Protected launcher: self-update and automatic revert |
 | `config/agent.toml` | Investor profile, runtime limits, discovery, notifications |
 | `docs/` | Metrics, self-improvement method, one file per agent version |
@@ -173,10 +175,10 @@ make test
 There is nothing to build. `./agent` and `./improver` set `PYTHONPATH` themselves. `./agent`
 uses `.venv/bin/python` if a `.venv/` exists; `./improver` always uses `python3` from `PATH`.
 
-**On a new installation**, also choose the reference ideas for the quality check once a
-few ideas are researched: put their ids into `data/eval/golden.json`
-(`{"ids": [12, 15, 21]}`). The defaults refer to the original database; until the ids
-exist, the quality check is skipped.
+**On a new installation**, also add private test families, so that improvement cycles are
+judged on cases they cannot read: `~/Library/Application Support/IncomeDeskEval/private_cases.py`
+with a `FAMILIES` dict like the one in `selfimprove/cases.py` (another folder:
+`INCOME_EVAL_PRIVATE_DIR`). Without it only the public families are used.
 
 ### First run
 
@@ -230,7 +232,7 @@ characters) behind an HTTPS reverse proxy; the server itself speaks plain HTTP.
 - **Controls**: Discover new ideas (shows requested/running/last result), Pause/Resume,
   Research next, Dismiss, Add your own idea, Retry.
 - **Improvements**: every agent version with a one-line headline linking to its details,
-  quality check result, release review, and cycles that did not ship.
+  measured result, release review, and cycles that did not ship.
 
 ## Configuration
 
@@ -239,7 +241,7 @@ Everything non-secret is in `config/agent.toml`:
 | Section | What to set |
 | --- | --- |
 | `[profile]` | Jurisdiction (tax research), currency, risk tolerance, goal, capital, constraints, marginal tax rate. Appears in every prompt, so set it to your situation. Defaults: Australia, AUD, conservative. Optional `owned_assets = []` lists confirmed assets as short strings. Empty means unknown. Avoid sensitive details. Queue previously capped ideas manually after confirmation. |
-| `[runtime]` | `backend = "codex"`, web search, worker interval, `discovery_hours` (8 = 3× a day), `max_model_calls_per_day` (0 = no cap), retries, lease, model and discovery timeouts. |
+| `[runtime]` | `backend = "codex"`, `model` and `reasoning_effort` (empty = the Codex CLI's built-in default, which can change with an update; only the owner changes these), web search, worker interval, `discovery_hours` (8 = 3× a day), `max_model_calls_per_day` (0 = no cap), retries, lease, model and discovery timeouts. |
 | `[discovery]` | Themes, seed ideas, news queries, extra RSS feeds, `baseline_ideas` (always researched first and shown on top). |
 | `[notify]` | `per_idea`, `per_idea_verdicts` (default `["pursue", "pilot"]`), `daily_digest`, `daily_digest_hour`. |
 
@@ -251,8 +253,9 @@ Environment variables:
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | Override the Keychain Telegram settings |
 | `TELEGRAM_KEYCHAIN_SERVICE` | Keychain service holding `bot_token`/`chat_id` (default `income-desk.telegram`) |
 | `INCOME_DASHBOARD_TOKEN` | Dashboard token when serving beyond localhost |
-| `CODEX_MODEL` | Model for the self-improvement agents (default: Codex's own default) |
-| `IMPROVER_MAX_CYCLES_PER_DAY`, `IMPROVER_MIN_MINUTES`, `IMPROVER_REVIEW_TIMEOUT_HOURS` | Cycle limits (defaults 10, 60, 8); `IMPROVER_MAX_CYCLES_PER_DAY=0` turns self-improvement off |
+| `CODEX_MODEL`, `IMPROVER_EFFORT` | Model (default: Codex's own default) and reasoning effort (default `high`) of the self-improvement agents |
+| `IMPROVER_BENCH_PARALLEL` | Test cases run at the same time (default 6) |
+| `IMPROVER_MAX_CYCLES_PER_DAY`, `IMPROVER_MIN_MINUTES`, `IMPROVER_REVIEW_TIMEOUT_HOURS` | Cycle limits (defaults 3, 60, 8); `IMPROVER_MAX_CYCLES_PER_DAY=0` turns self-improvement off |
 
 An optional top-level `dashboard_url = "..."` in `config/agent.toml` sets the link used in
 Telegram messages (default `http://127.0.0.1:8767/`).
@@ -278,22 +281,21 @@ Setup, once:
 
 ## Self-improvement
 
-`./improver` runs at most **10 cycles per UTC day, at least an hour apart**, each after a
-newly finished research run. No new cycle starts while a deployed version awaits its
+`./improver` runs at most **3 cycles per UTC day, at least an hour apart**, each after a
+newly finished research run, or after 8 hours without one. No new cycle starts while a deployed version awaits its
 release review, so the daily maximum is a ceiling rather than a typical count:
 
-1. **Evaluate and plan** (Codex): study the latest research run, the health check and the
-   lessons from earlier cycles; research better methods; plan one improvement.
+1. **Evaluate and plan** (Codex): study what the agent measurably gets wrong, the latest
+   research run, the health check and the results of earlier cycles; research better methods; plan one improvement.
 2. **Critique** (Claude, a different model family): independent research and APPROVE,
    REVISE or REJECT.
 3. **Implement** (Codex, in a git worktree): code, tests, version bump, headline.
 4. **Verify**: only allowed paths changed; integrity checks; `make test` and `make check`.
    A failed verification gets one fix attempt.
-5. **Quality check**: the summary stage of 6 reference ideas is re-run on the new code and
-   scored; more than 5 points worse than the live version rejects the cycle. Claude
-   compares old and new reports in random order (advisory). Skipped when a change does
-   not touch `src/income_agent/` or `config/` (e.g. supervisor or prompt changes), and
-   when the reference ideas do not exist in the database.
+5. **Prove it**: old and new version research the same invented products with known answers.
+   The change ships only if it is better by more than chance, twice, without recommending
+   a trap or bloating the prompts. Otherwise the old version stays. Dashboard, docs and
+   notification changes need passing tests only.
 6. **Deploy**: commit, tag `vX.Y.0`, push, restart, 3-minute smoke test (rollback if the
    worker or dashboard fails).
 7. **Release review** (Claude): KEEP or ROLLBACK (git revert, push, restart). It runs after
@@ -314,25 +316,25 @@ IMPLEMENTER, TRANSIENT, NONE or SUPERVISOR). Only faults in the protected core g
 through Telegram and the dashboard ("Needs your attention"). Usage limits and timeouts
 pause a cycle and resume it 30 minutes later.
 
-**The loop improves itself too.** Cycles may change the supervisor (`selfimprove/loop.py`,
-its prompts and tests). After such a deploy the launcher runs the protected tests on the
-new supervisor and starts it; if they fail or it exits within 30 minutes, the launcher
-reverts the commit and restarts the previous one.
+**The loop cannot change itself.** Everything in `selfimprove/` is protected; a planner that
+finds a fault there reports it to you. After you change it, restart `./improver`.
 
-**Quality gates**, based on current research on self-improving agents (method and
-sources: [docs/self-improvement-practices.md](docs/self-improvement-practices.md)):
+**Safeguards** (method, limits and sources:
+[docs/self-improvement-practices.md](docs/self-improvement-practices.md)):
 
-- **Integrity**: deleted or skipped tests, removed tests or 3+ assertions, weakened
-  evidence rules in the research prompts, or more than 800 changed lines outside `docs/`
-  reject a cycle.
-- **Held-out benchmark**: reference ideas in `data/eval/golden.json` (outside git and out
-  of the cycles' reach), scored by a protected deterministic scorecard: key figures filled
-  *and* found in the research notes, primary sources, unknowns, completeness. One re-run
-  before rejecting; a jump of more than 15 points is flagged as suspicious.
-- **Independent judge**: Claude critiques, reviews and judges; Codex builds. Without
-  Claude, Codex stands in and every such output is marked.
-- **Lessons learned**: rejected and rolled-back cycles are listed for every planner.
-- **Human oversight**: weekly Telegram summary with the quality trend.
+- **Integrity**: deleted or skipped tests, removed tests or 3+ assertions, weakened evidence
+  rules, agent code that refers to the quality check, changed model settings, or more than
+  800 changed lines outside `docs/` reject a cycle.
+- **Fresh and private cases**: the numbers change in every test, and some case families are
+  stored where the building agents cannot read them.
+- **No slow decline**: repairs and simplifications are compared with the last version that
+  proved itself, not merely the previous one.
+- **Independent critic**: Claude critiques and reviews; Codex builds. Without Claude, Codex
+  stands in and every such output is marked.
+- **Memory**: every attempt is listed with its measured result for the next planner. After two
+  unproven cycles in a row, the next one removes prompt text instead of adding it.
+- **Outcomes**: prices and payouts 30 to 365 days after each verdict are compared with cash.
+- **Human oversight**: weekly Telegram summary of what shipped and what was not proven.
 
 Cycle artefacts are in `data/cycles/NNNN/` (plan, critique, implementation, quality check,
 review); every shipped version is documented in `docs/improvements/vX.Y.0.md`.
@@ -363,7 +365,7 @@ All runtime data is in `data/` (not in git):
 | `agent.sqlite3` | Ideas, notes, tasks, events, improvements, quality scores |
 | `reports/` | Markdown executive summaries |
 | `cycles/NNNN/` | Self-improvement cycle artefacts |
-| `eval/` | Reference ideas and cached baseline reports for the quality check |
+| `eval/` | Results of the quality check on the public case families |
 | `improver.stdout` | Launcher and supervisor log |
 | `worker.log`, `dashboard.log` | Child process logs |
 
@@ -374,10 +376,10 @@ Every model call is billed to your OpenAI account (Codex) or Claude plan. Roughl
 - **Research**: 7 calls per idea, plus discovery 3 times a day and retries. At 20-30
   minutes per idea, a full day of research is up to about 50 ideas, so a few hundred
   calls while the backlog lasts. Cap it with `max_model_calls_per_day`.
-- **Self-improvement**: per cycle about 3-4 Codex calls (plan, implement, perhaps a fix)
-  and 2-3 Claude calls (critique, judge, release review), plus 6 summary calls for the
-  quality check (12 when it re-runs; 6 more once per version for the baseline). These are
-  not counted by `max_model_calls_per_day`; limit them with `IMPROVER_MAX_CYCLES_PER_DAY`.
+- **Self-improvement**: per cycle about 3-4 Codex calls and 2 Claude calls, plus the quality
+  check: about 85 research calls when a change fails early, up to about 350 when it passes
+  every step. These are not counted by `max_model_calls_per_day`; limit them with
+  `IMPROVER_MAX_CYCLES_PER_DAY`.
 
 ## Updating, manual changes and rollback
 

@@ -18,10 +18,10 @@ shows them on a local dashboard.
 - The agent reads public https sources and calls the model. It must not place trades,
   connect broker accounts or spend money. Reports are research, not advice; prompts
   must keep demanding evidence, realistic net figures and worst cases.
-- Self-improvement cycles may edit the supervisor (`selfimprove/loop.py`, prompts, tests)
-  but never the protected core: `selfimprove/guard.py`, `launcher.py`, `test_guard.py`,
-  `scorecard.py`, `bench.py`, `scripts/`, `agent`, `improver`, `Makefile`, this file.
-  Every cycle passes integrity checks and a held-out quality check
-  (docs/self-improvement-practices.md).
+- Self-improvement cycles may edit the agent, its tests, docs and config, but nothing in
+  `selfimprove/`, `scripts/`, `agent`, `improver`, `Makefile`, this file, or the model settings.
+- A change to how ideas are found or analysed ships only when `selfimprove/gate.py` proves it
+  better on known-answer cases; "not proven" keeps the old version. Never tune the agent to
+  the cases or copy the private ones into the repository (docs/self-improvement-practices.md).
 - Tests (`make test`) must not need network or credentials; inject fake backends/fetchers.
   `./agent worker --once` performs live, billable work — not a test.

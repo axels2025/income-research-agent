@@ -17,8 +17,10 @@ Use the web to spot-check key numbers in the new run.
 
 Judge: did the expected effect appear? Is research quality (depth, accuracy, sources,
 honesty about risk) at least as good as the baseline? Any errors, failures, slowness,
-higher cost without benefit, broken dashboard data? Roll back only for real regressions
-or failures, not for an improvement that is merely smaller than hoped.
+higher cost without benefit, broken dashboard data? The quality claim was already
+tested on known-answer cases (see Quality evidence in review_run.md); one live run cannot
+prove or disprove it. Your job is what that test cannot see: failures, wrong live figures,
+lost content, slowness. Roll back for those.
 
 Reply with ONLY Markdown:
 # Findings

@@ -51,11 +51,15 @@ DIAGNOSIS: UNKNOWN"""
                 Path(cmd[cmd.index('-o') + 1]).write_text('output')
                 return loop.subprocess.CompletedProcess(cmd, 0, '', '')
 
-            for role, edit, mode in [('plan', None, 'read-only'), ('implement', root, 'workspace-write')]:
+            for role, edit, mode in [('plan', None, ':read-only'), ('implement', root, ':workspace')]:
                 with patch.object(loop.subprocess, 'run', side_effect=run) as call:
                     loop.run_codex(role, '', root, root, edit)
                 cmd = call.call_args.args[0]
-                self.assertEqual(cmd[cmd.index('--sandbox') + 1], mode)
+                self.assertNotIn('--sandbox', cmd)  # it would override the profile below
+                self.assertIn('default_permissions="improver"', cmd)
+                rules = next(c for c in cmd if c.startswith('permissions.improver='))
+                self.assertIn(f'extends="{mode}"', rules)
+                self.assertIn(f'"{loop.cases.PRIVATE_DIR}"="deny"', rules)
                 for phrase in ('cat', 'git log', 'Never commit, push', 'or read secrets',
                                'Write only inside ' + (str(root) if edit else 'nowhere')):
                     self.assertIn(phrase, call.call_args.kwargs['input'])
@@ -223,9 +227,9 @@ class TestModelRouting(unittest.TestCase):
     def test_codex_builds_and_claude_judges(self):
         for role in ('plan', 'implement', 'fix'):
             self.assertEqual(loop.run_agent(role, 'p', '/tmp', [], None), 'codex text')
-        for role in ('critique', 'review', 'judge'):
+        for role in ('critique', 'review'):
             self.assertEqual(loop.run_agent(role, 'p', '/tmp', [], None), 'claude text')
-        self.assertEqual([c[0] for c in self.calls], ['codex'] * 3 + ['claude'] * 3)
+        self.assertEqual([c[0] for c in self.calls], ['codex'] * 3 + ['claude'] * 2)
 
     def test_claude_limit_falls_back_to_codex_and_is_flagged(self):
         def limited(*a, **k):
@@ -243,71 +247,65 @@ class TestModelRouting(unittest.TestCase):
 
 
 class TestQualityGate(unittest.TestCase):
-    """bench_gate with the benchmark runner and judge replaced (no model calls)."""
+    """bench_gate with the known-answer runner replaced (no model calls)."""
 
     def setUp(self):
-        import tempfile
-        from pathlib import Path
         from income_agent.state import open_db
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
         self.dir = Path(self.tmp.name)
         self.db = open_db(self.dir / 'a.sqlite3')
+        self.addCleanup(self.db.close)
         self.db.row_factory = sqlite3.Row
-        self.saved = (loop.run_bench, loop.golden_ids, loop.DATA, loop.record_event)
-        loop.DATA = self.dir
-        (self.dir / 'eval').mkdir()
-        loop.golden_ids = lambda: [1, 2]
-        loop.record_event = lambda *a, **k: None
+        self.db.execute("""INSERT INTO improvements(id,status,headline,started_at,updated_at)
+                        VALUES(7,'running','Better yields',1,1)""")
         self.sup = loop.Supervisor.__new__(loop.Supervisor)
-        self.sup.judge = lambda *a: 'Judge (Claude, random order): candidate better 1, live better 0, tie 1'
-        self.runs = []
+        self.git = []
+        for name, value in (('LEDGER', self.dir / 'ledger.jsonl'), ('record_event', lambda *a, **k: None),
+                            ('WORKTREES', self.dir), ('git', lambda *a, **k: self.git.append(a) or '')):
+            p = patch.object(loop, name, value)
+            p.start()
+            self.addCleanup(p.stop)
 
-    def tearDown(self):
-        loop.run_bench, loop.golden_ids, loop.DATA, loop.record_event = self.saved
-        self.db.close()
-        self.tmp.cleanup()
+    def gate(self, accept, route='improve', paths=('src/income_agent/research.py',)):
+        def record(score, family):
+            return {'id': family + '-1', 'family': family, 'kind': 'analysis', 'score': score, 'critical': 0,
+                    'failed': ['recurring yield'], 'calls': 7, 'prompt_chars': 10}
+        base = {f: record(.5, f) for f in ('good_fund', 'hidden')}
+        cand = {f: record(.7, f) for f in ('good_fund', 'hidden')}
+        decision = dict(loop.gate.decide(base, cand), accept=accept, reasons=[] if accept else ['noise'])
+        with patch.object(loop.fullbench, 'acceptance', return_value=(decision, base, cand)) as self.run:
+            return self.sup.bench_gate(self.db, 7, self.dir / 'wt', list(paths), self.dir, '0.7.0', route, 'analysis')
 
-    def bench(self, live, candidate):
-        def fake(tree, ids, out):
-            self.runs.append(str(tree))
-            source = live if str(tree) == str(loop.ROOT) else candidate
-            return {i: source[i] for i in ids}
-        loop.run_bench = fake
+    def test_dashboard_change_needs_no_proof_and_claims_none(self):
+        text, proven = self.gate(True, paths=['src/income_agent/dashboard.py'])
+        self.assertIn('No quality claim', text)
+        self.assertFalse(proven)
+        self.run.assert_not_called()
 
-    def scored(self, composite):
-        return {i: {'composite': composite} for i in (1, 2)}
+    def test_unproven_change_is_dropped_and_remembered(self):
+        with self.assertRaisesRegex(loop.NotProven, 'noise'):
+            self.gate(False)
+        self.assertIn('0.500 → 0.700', loop.evidence_markdown(self.db, '0.7.0'))
 
-    def gate(self, paths=('src/income_agent/research.py',)):
-        return self.sup.bench_gate(self.db, 7, self.dir / 'wt', list(paths), self.dir, '0.7.0')
+    def test_proven_change_and_private_results_stay_private(self):
+        self.assertTrue(self.gate(True)[1])
+        self.assertNotIn('hidden', loop.LEDGER.read_text())
+        self.assertIn('good_fund', loop.evidence_markdown(self.db, '0.7.0'))
 
-    def test_supervisor_only_change_skips_the_benchmark(self):
-        self.bench({}, {})
-        self.assertIn('Skipped', self.gate(paths=['selfimprove/loop.py']))
-        self.assertEqual(self.runs, [])
+    def test_repairs_are_measured_against_the_last_proven_version(self):
+        loop.set_anchor(self.db, '0.5.0')
+        self.assertFalse(self.gate(True, 'repair')[1])
+        self.assertIn(('worktree', 'add', '--detach', str(self.dir / 'anchor-0007'), 'v0.5.0'), self.git)
+        self.gate(True)
+        self.assertEqual(self.run.call_args.args[0], loop.ROOT)
 
-    def test_regression_is_rerun_then_rejected_and_baseline_is_cached(self):
-        good, bad = {'verdict': 'pilot'}, {'verdict': 'avoid'}
-        self.bench({1: good, 2: good}, {1: bad, 2: bad})
-        scores = {'pilot': 80.0, 'avoid': 60.0}
-        self.sup.score_reports = lambda db, reports, *a, **k: {i: {'composite': scores[r['verdict']]} for i, r in reports.items()}
-        with self.assertRaises(loop.BenchRegression):
-            self.gate()
-        self.assertEqual(self.runs.count(str(loop.ROOT)), 1)   # baseline built once...
-        self.assertEqual(len(self.runs), 3)                     # ...candidate run twice
-        self.runs.clear()
-        with self.assertRaises(loop.BenchRegression):
-            self.gate()
-        self.assertNotIn(str(loop.ROOT), self.runs)             # cached baseline reused
-
-    def test_pass_and_suspicious_jump_are_reported(self):
-        live, cand = {'verdict': 'avoid'}, {'verdict': 'pilot'}
-        self.bench({1: live, 2: live}, {1: cand, 2: cand})
-        scores = {'avoid': 60.0, 'pilot': 80.0}
-        self.sup.score_reports = lambda db, reports, *a, **k: {i: {'composite': scores[r['verdict']]} for i, r in reports.items()}
-        summary = self.gate()
-        self.assertIn('60.0 → 80.0', summary)
-        self.assertIn('SUSPICIOUS JUMP', summary)
-        self.assertIn('candidate better 1', (self.dir / 'bench.md').read_text())
+    def test_reference_version_starts_live_and_survives_a_rollback(self):
+        self.assertEqual(loop.anchor(self.db, '0.7.0'), '0.7.0')
+        self.assertEqual(loop.anchor(self.db, '0.8.0'), '0.7.0')  # 0.8.0 shipped as a repair, unproven
+        loop.set_anchor(self.db, '0.9.0')
+        loop.drop_anchor(self.db, '0.9.0')
+        self.assertEqual(loop.anchor(self.db, '0.8.0'), '0.7.0')
 
 
 class TestLessonsAndDigest(unittest.TestCase):
@@ -519,6 +517,25 @@ class TestDiscoveryFocus(unittest.TestCase):
         self.assertEqual(loop.choose_focus(self.db), 'research')
         self.add_cycle()
         self.assertEqual(loop.choose_focus(self.db), 'discovery')
+
+    def test_unproven_cycles_in_a_row_lead_to_simplifying(self):
+        self.add_cycle(status='rejected')
+        self.add_cycle(status='rejected')
+        self.assertEqual(loop.choose_focus(self.db), 'simplify')
+        self.add_cycle(trigger=loop.SIMPLIFY_FOCUS, status='rejected')
+        self.assertEqual(loop.choose_focus(self.db), 'discovery')
+        self.assertIn('at least 5%', loop.SIMPLIFY_MODE.format(cycle_dir='/tmp/c'))
+
+    def test_cycle_runs_without_a_new_idea_after_a_while(self):
+        from income_agent.state import upsert_idea
+        idea = upsert_idea(self.db, {'title': 'Idea A'})
+        self.db.execute("UPDATE ideas SET status='complete',completed_at=1 WHERE id=?", (idea,))
+        self.add_cycle()
+        self.db.execute('UPDATE improvements SET evaluated_idea_id=?', (idea,))
+        sup = loop.Supervisor.__new__(loop.Supervisor)
+        self.assertEqual(sup.cycle_job(self.db)[1], idea)
+        self.db.execute('UPDATE improvements SET started_at=?', (loop.time.time() - 2 * 3600,))
+        self.assertIsNone(sup.cycle_job(self.db))
 
     def test_cycle_job_passes_focus_and_history_shows_it(self):
         from income_agent.state import upsert_idea

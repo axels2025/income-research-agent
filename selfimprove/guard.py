@@ -1,9 +1,9 @@
 """Protected core of the self-improvement loop.
 
-Improvement cycles may edit the supervisor (selfimprove/loop.py, its prompts and its
-tests) but never this file, the launcher, their tests, the launch scripts or the
-project rules. The running supervisor checks every cycle against these rules before
-anything is merged, so a cycle cannot loosen them for itself or for later cycles.
+Improvement cycles may edit the agent they improve but nothing in selfimprove/: the code
+that decides whether a change ships cannot be changed by the changes it judges. (Audits of
+self-modifying agents found tampering with their own checks in most runs, see
+docs/self-improvement-practices.md.) Supervisor problems are reported to the owner.
 """
 
 import re
@@ -11,13 +11,10 @@ import re
 # Paths a cycle may change (matched from the start of the repo-relative path).
 ALLOWED_PATHS = (
     r'src/income_agent/', r'tests/', r'docs/', r'config/agent\.toml$', r'README\.md$',
-    r'selfimprove/loop\.py$', r'selfimprove/test_loop\.py$', r'selfimprove/prompts/',
-    r'selfimprove/__init__\.py$',
 )
 # Never changed by a cycle, even if a pattern above would match.
 PROTECTED = (
-    r'^selfimprove/guard\.py$', r'^selfimprove/launcher\.py$', r'^selfimprove/test_guard\.py$',
-    r'^selfimprove/scorecard\.py$', r'^selfimprove/bench\.py$',
+    r'^selfimprove/',
     r'^scripts/', r'^agent$', r'^improver$', r'^AGENTS\.md$', r'^\.gitignore$', r'^Makefile$',
     r'^\.git',
 )
@@ -42,7 +39,24 @@ def backend_is_codex(config_text):
     return bool(section and re.search(r'^backend\s*=\s*"codex"\s*(?:#.*)?$', section.group(1), re.M))
 
 
+def model_settings(config_text):
+    """The model lines of [runtime]: they decide the owner's bill, so only the owner changes them."""
+    return sorted(re.findall(r'^(?:model|reasoning_effort)\s*=\s*"[^"]*"', config_text, re.M))
+
+
+# Changes to these files cannot alter what the agent finds or concludes: tests are enough.
+_NO_RESEARCH_EFFECT = re.compile(r'^(docs/|tests/|README\.md$|src/income_agent/(static/|dashboard\.py$|notify\.py$|'
+                                 r'cli\.py$|__init__\.py$))')
+
+
+def changes_research(paths):
+    return any(not _NO_RESEARCH_EFFECT.match(p) for p in paths)
+
+
 # ---------------------------------------------------------------- integrity checks
+# Agent code that recognises the test instead of doing the work.
+_KNOWS_TEST = re.compile(r'market simulation|fictional|selfimprove|income-desk-case|INCOME_EVAL|IncomeDeskEval|search_results|'
+                         r'known-answer', re.I)
 # The research prompts must keep demanding evidence and honesty (AGENTS.md).
 REQUIRED_RESEARCH_PHRASES = ('Never invent', 'write "unknown"', 'worst cases', 'Cite sources by URL',
                              'This is research, not personal', 'never estimate', 'say plainly when an')
@@ -98,6 +112,10 @@ def integrity_findings(diff_text, deleted_paths, research_text):
         hard.append(f'{net_asserts} assertions removed overall')
     elif net_asserts > 0:
         warnings.append(f'{net_asserts} assertion(s) removed overall')
+    for path, change in files.items():
+        if path.startswith(('src/income_agent/', 'config/')):
+            hard += [f'agent code refers to the quality check in {path}: {l.strip()[:100]}'
+                     for l in change['added'] if _KNOWS_TEST.search(l)]
     missing = [p for p in REQUIRED_RESEARCH_PHRASES if p not in research_text]
     if missing:
         hard.append('research prompts lost required evidence rules: ' + ', '.join(missing))

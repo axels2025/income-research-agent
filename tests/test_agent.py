@@ -441,17 +441,32 @@ class TestVerdictFilterAndBaseline(Base):
 
 
 class TestQualityOnDashboard(Base):
-    def test_quality_check_shows_live_and_candidate_means(self):
-        from income_agent.dashboard import quality_for
-        self.assertIsNone(quality_for(self.db, 1, '0.7.0'))  # no quality table yet
-        self.db.execute("""CREATE TABLE quality_scores (id INTEGER PRIMARY KEY, idea_id INTEGER,
-            version TEXT, source TEXT, improvement_id INTEGER, run_tag TEXT, composite REAL,
-            scores TEXT, at REAL)""")
-        rows = [(1, '0.7.0', 'bench', None, 'baseline', 80.0), (2, '0.7.0', 'bench', None, 'baseline', 70.0),
-                (1, 'cycle-9', 'bench', 9, 'candidate', 84.0), (2, 'cycle-9', 'bench', 9, 'candidate', 76.0)]
-        self.db.executemany("""INSERT INTO quality_scores(idea_id,version,source,improvement_id,run_tag,
-            composite,scores,at) VALUES(?,?,?,?,?,?,'{}',0)""", rows)
-        self.assertEqual(quality_for(self.db, 9, '0.7.0'), {'candidate': 80.0, 'live': 75.0, 'ideas': 2})
+    def test_measured_result_is_shown(self):
+        from income_agent.dashboard import snapshot
+        self.db.execute("""INSERT INTO improvements(status,evidence,started_at,updated_at)
+                        VALUES('kept','12 known-answer cases: 0.5 → 0.7',1,1)""")
+        self.assertIn('0.5 → 0.7', snapshot(self.db, self.config)['improvements'][0]['evidence'])
+
+
+class TestModelSettings(Base):
+    def command(self, **runtime):
+        from pathlib import Path
+        from unittest.mock import patch
+
+        def run(cmd, **kwargs):
+            Path(cmd[cmd.index('-o') + 1]).write_text('ok')
+            return llm.subprocess.CompletedProcess(cmd, 0, '', '')
+        with patch.dict(llm.os.environ, OPENAI_API_KEY='fake'), \
+                patch.object(llm.shutil, 'which', return_value='/bin/codex'), \
+                patch.object(llm.subprocess, 'run', side_effect=run) as call:
+            llm.CodexBackend(dict(self.config['runtime'], **runtime)).complete('i', 'p')
+        return call.call_args.args[0]
+
+    def test_model_and_effort_reach_codex(self):
+        cmd = self.command(model='gpt-x', reasoning_effort='high')
+        self.assertEqual(cmd[cmd.index('-m') + 1], 'gpt-x')
+        self.assertIn('model_reasoning_effort="high"', cmd)
+        self.assertNotIn('-m', self.command(model='', reasoning_effort=''))
 
 
 class TestDiscoveryRequests(Base):

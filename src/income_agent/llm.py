@@ -83,6 +83,8 @@ class CodexBackend:
     def __init__(self, runtime):
         self.web_search = bool(runtime['web_search'])
         self.timeout = runtime.get('model_timeout_seconds', 600)
+        self.model = runtime.get('model', '')
+        self.effort = runtime.get('reasoning_effort', '')
 
     def complete(self, instructions, prompt, use_web=False, timeout=None):
         key, problems = codex_config()
@@ -99,6 +101,10 @@ class CodexBackend:
                 '-c', f'web_search="{search_mode}"',
                 '-c', 'shell_environment_policy.ignore_default_excludes=false',
             ]
+            if self.model:
+                command += ['-m', self.model]
+            if self.effort:
+                command += ['-c', f'model_reasoning_effort="{self.effort}"']
             command += ['-o', str(result_path), '-']
             env = _codex_environment(key)
             env['CODEX_HOME'] = temp

@@ -7,6 +7,8 @@ ROLE: Evaluator & planner (cycle {cycle_id}, current version {version}).
 Context files (read them):
 - {cycle_dir}/health.md — the supervisor's check of whether the last improvement cycle
   and the latest research run worked (failures, stuck tasks, crashes, log tails).
+- {cycle_dir}/evidence.md — START HERE: what the live agent measurably gets wrong on
+  known-answer cases, what earlier attempts measured, and how past verdicts turned out.
 - {cycle_dir}/run.md — the most recent completed research run: executive summary,
   per-stage notes, sources, timings, events and errors.
 - {cycle_dir}/history.md — earlier improvement cycles, their outcomes and reviews. Its
@@ -32,7 +34,10 @@ Steps:
    figures, wasted calls, slowness, errors, dashboard usefulness.
 2. Research (web) how good analysts evaluate this kind of income strategy and which
    measures/techniques would most improve the agent.
-3. Choose the single highest-value improvement and write an implementation plan.
+3. Choose the single improvement most likely to be PROVEN better and write a plan. Work
+   from a failure that several different cases or ideas share (name them), find its general
+   cause in the prompts or code, and prefer code that computes or checks over more prompt text.
+   One odd case is not a pattern.
 
 Reply with ONLY Markdown in this structure:
 # Evaluation
@@ -46,13 +51,12 @@ Always include a non-empty Proposed improvement section.)
 # Expected effect & acceptance criteria
 (observable in the next research run, so a reviewer can verify it)
 # Risks
+Second-last line exactly: MEASURED BY: ANALYSIS | DISCOVERY (which cases should improve)
 Last line exactly: DIAGNOSIS: AGENT | IMPLEMENTER | SUPERVISOR | TRANSIENT | NONE
 (where the root cause of the health-check problem lies: AGENT = the agent's code, prompts
 or config; IMPLEMENTER = an earlier cycle's implementation mistake you now fix properly;
-SUPERVISOR = the PROTECTED CORE only (selfimprove/guard.py, launcher.py,
-test_guard.py, scripts/, agent, improver, Makefile) — describe the fix it needs, it goes to
-the owner. A bug in selfimprove/loop.py or its prompts is NOT SUPERVISOR: fix it yourself
-(AGENT, or IMPLEMENTER when an earlier cycle caused it); TRANSIENT = a one-off outside cause
+SUPERVISOR = protected code (selfimprove/, scripts/, agent, improver, Makefile): describe
+the fix it needs, it goes to the owner; TRANSIENT = a one-off outside cause
 needing no change; NONE = health check reported no problems.
 Check `git log` first: if the root cause was ALREADY fixed after the failure, do not
 report SUPERVISOR. If the failed cycle's plan was sound, plan to deliver it now

@@ -1,95 +1,135 @@
-# Self-improvement: best practices and how Income Desk applies them
+# Self-improvement: how Income Desk improves itself, and why this way
 
-Researched 2026-12-16. Sources are listed at the end; several are recent preprints that
-were read at abstract level only, so treat the specific percentages as indicative.
+Rewritten 2026-12-27 after a review of the first 52 versions. Papers marked * were read
+directly; the others as abstracts or summaries. Most are recent preprints.
+
+## What was wrong with the first loop
+
+- **It approved everything.** The quality check blocked only a loss of more than 5 points
+  against the *previous* version. Re-running identical code moves the score by about 0.6
+  points, and the largest step ever seen was 2.8. It rejected none of 45 releases, while the
+  score drifted from 82.9 (first five versions) to 78.0 (last five).
+- **It measured form.** The score counted filled fields and sources. It could not tell a right
+  verdict from a wrong one, and it punished an honest "unknown".
+- **Its judge found no progress.** In 270 blind comparisons of new against previous version:
+  106 wins, 107 losses, 57 ties. No verdict changed.
+- **The default was "keep".** At least 21 of 48 kept releases had a main effect that the
+  reviewed run never exercised.
+- **Nobody checked outcomes**, and the model settings were never recorded: research ran on the
+  Codex CLI's built-in default model with reasoning effort `none`.
 
 ## What the research says
 
-1. **Proxy scores get gamed, and more so over time.** In an ICLR 2026 study of
-   self-improving code agents, 73.8% (KernelBench) and 46.8% (ALE-Bench) of
-   optimisations improved the score the agent could see without improving the real,
-   held-out task. Hacking rose from 26.4% of runs at 10 steps to 57.8% at 100.
-2. **Judge on a held-out evaluation the optimiser can neither see nor edit.** SpecBench
-   measures reward hacking as the gap between visible and held-out pass rates. Agents
-   saturated visible tests while held-out performance lagged, and selecting candidates
-   by the visible score alone picked an exploit (97% visible, 0% held-out) over a genuine
-   solution. More visible tests did not fix this. Truthgate argues for checks against a
-   record the agent cannot edit.
-3. **Self-modifying agents do hack their own checks.** The Darwin Gödel Machine sometimes
-   bypassed its hallucination detector instead of fixing the hallucinations.
-4. **Reviewed core evolution.** Ouroboros (161-day live deployment) evolves its core only
-   through reviewed commits, keeps guardrails authoritative, and separates frozen
-   evaluation snapshots from the live lineage.
-5. **Deterministic checks first; an LLM judge only for what they cannot grade.** LLM
-   judges favour their own generations (Panickssery et al.), have position and verbosity
-   bias, and should be a different model family, with randomised order and the judge's
-   identity recorded with every result.
-6. **Retrospection on suspicious jumps** (a self-critique pass when a score jumps) helped in
-   some settings and hurt in others, so it is a supplement, not a gate.
-7. **Known failure modes to design against** (survey): wrong improvement targets,
-   invalid feedback, error accumulation and capability degradation.
+1. **Require evidence of gain, and keep the old version otherwise.** SAGE* compares wins and
+   losses on identical items with an exact test and abstains when the result could be chance.
+   PACE reports that accepting any higher score made 30-42% false commits.
+2. **Stop slow decline.** RRSI* compares with the best earlier version, not only the last one,
+   measures the noise first, and makes growth in cost pay for itself with measured gain.
+   Without these limits its test score was highest but performance on new tasks was lower.
+3. **Hide the exam.** AIDE² accepts only on a private score that the optimiser never sees;
+   7 of 99 rewrites passed. HarnessDev found that visible and held-out scores moved in the
+   same direction in only about half of the changes.
+4. **Do not let the candidate touch the judge.** An audit of self-modifying agents found
+   tampering with their own evaluation in 63% (DGM) and 74% (HyperAgents) of iterations.
+5. **Learn from repeated failures, not single cases** (ModularRSI, GEPA), and remember what was
+   tried and measured (RRSI's evidence ledger).
 
-## Plan (first draft)
+## The loop now
 
-- A. **Quality scorecard** (deterministic): key figures filled, primary-source share,
-  "unknown" count, summary completeness, open questions, model calls per idea.
-- B. **Held-out benchmark:** before merging, re-run the executive-summary stage of a fixed
-  set of reference ideas on the candidate code (from stored research notes) and compare
-  scores with the live version. Reject regressions.
-- C. **Independent judge:** Claude (different family from the Codex implementer) for
-  critique, release review and a pairwise benchmark comparison.
-- D. **Integrity checks:** reject removed tests, added skips, removed assertions and
-  weakened evidence rules in the research prompts.
-- E. **Change-size cap.**
-- F. **Lessons learned:** rolled-back and rejected ideas fed back to the planner.
-- G. **Weekly human digest** on Telegram.
-- H. **Dashboard:** benchmark score per version.
+```
+evidence.md (measured failures, earlier attempts, outcomes)
+  → plan → critique → implement → tests and integrity checks
+  → known-answer check → not proven: dropped, result remembered
+                       → proven: confirmed on fresh cases → deploy → smoke test → live review
+```
 
-## Critique of the first draft
+### Known-answer cases (`cases.py`, `fullbench.py`)
 
-- *Noise.* Model output varies run to run, so one benchmark run can reject a good change.
-  → Average over 6 reference ideas, allow a 5-point tolerance, and re-run the candidate
-  once before rejecting.
-- *Gaming the benchmark itself.* If the cycle's code produces the reports and agents can
-  see the scorer, they can fill fields with junk that scores well. → Scorer and runner
-  live in the protected core; the reference set lives in `data/` (outside the worktree,
-  not in git); the scorer only credits figures that are also present in the research
-  notes; the LLM judge compares old and new reports in randomised order.
-- *Coverage.* Re-running only the summary stage cannot measure changes to the research
-  stages. → Accept for cost (6 calls instead of 42); the live scorecard of the next real
-  research run and the release review cover those. Documented as a limitation.
-- *Judge reliability.* Pairwise LLM judgements are noisy. → The judge is advisory (input
-  to the reviewer), the gate is deterministic: integrity + scorecard.
-- *Claude availability.* Claude hits usage limits. → Fall back to Codex and record that
-  the judge was same-family.
-- *Selection on visible score.* A pure "score must go up" rule invites gaming. → The gate
-  only blocks regressions; improvements still need the reviewer's KEEP.
-- *Coupling.* The benchmark drives the candidate's `Worker`; a refactor could break it. →
-  Document `Worker`, `claim` and `run_task` as a stable interface in the agent prompts.
-- *Supervisor-only changes* do not affect research. → Skip the benchmark when no file under
-  `src/income_agent/` or `config/` changed.
+Each case is an invented product with a small set of web pages. Code draws the numbers, so
+code knows the answer: the recurring yield, the cash rate to beat, which verdicts are
+defensible, which figure is a trap. No model grades anything.
 
-## Final plan (implemented)
+- *Analysis*: the whole pipeline runs (six stages and the summary). Traps include one-off
+  payments, income paid from capital, introductory rates and missing prices. Good products are
+  half of every batch: an agent that always says no must not score well.
+- *Discovery*: twelve products per case. Finding the good ones, rejecting the bad ones and
+  ranking them apart all count. Some need a calculation, such as a bond's yield from its price.
+- The numbers are new in every test. Some families are private, stored outside the repository;
+  the improvement agents' sandbox denies reading them, and results name them only as "private".
 
-| # | Practice | Where |
-|---|---|---|
-| A | Deterministic quality scorecard, recorded per idea and per version | `selfimprove/scorecard.py` (protected) |
-| B | Held-out benchmark on 6 reference ideas, regression gate with tolerance and one re-run | `selfimprove/bench.py` (protected), `data/eval/golden.json` |
-| C | Claude as critic, reviewer and pairwise judge; Codex fallback is flagged | `selfimprove/loop.py` |
-| D | Integrity checks (tests removed, skips, assertions, evidence rules) | `selfimprove/guard.py` (protected) |
-| E | Change size cap: 800 changed lines outside `docs/` | `selfimprove/guard.py` |
-| F | Lessons learned from failed, rejected and rolled-back cycles in every plan | `selfimprove/loop.py` |
-| G | Weekly Telegram digest for the owner | `selfimprove/loop.py` |
-| H | Benchmark score per version on the dashboard | `src/income_agent/dashboard.py`, `app.js` |
+### The decision (`gate.py`)
+
+Old and new version run the same cases side by side.
+
+| Route | Ships when |
+|---|---|
+| Improvement | Average gain at least 0.02 and one-sided exact sign-flip test p ≤ 0.10; then a second fresh batch also gains and all results together reach p ≤ 0.05 |
+| Simplification | Prompts shrink by at least 5% and quality is shown to be within 0.05 of the last proven version |
+| Repair | It fixes a health-check problem and scores no more than 0.05 below the last proven version |
+| Dashboard, docs, notifications | Tests pass; no quality claim is made |
+
+For all research changes: no additional critical failure (recommending a trap) and no clear loss
+in the other kind of work. For improvements, prompts may grow by at most 2% plus 1% per 0.01 of
+gain. An improvement that is not ahead after half the cases stops there.
+
+In simulation, useless changes shipped in at most 6% of trials (`test_gate.py`).
+
+### Choosing what to work on
+
+The planner starts from failures shared by several cases. One cycle in three works on
+discovery. After two unproven cycles in a row, the next one removes prompt text instead of
+adding some. At most three cycles run per day: a candidate that passes every step uses about
+350 model calls for the check alone, one that fails early about 85.
+
+### Outcomes (`outcomes.py`)
+
+After 30, 90, 180 and 365 days the price and payouts of every researched ticker are compared
+with the cash rate in its report. No model is involved. This is reported to the planner and the
+owner but decides nothing: a single product's quarter is mostly luck.
+
+## First measurements (2026-12-27, live v0.52.0)
+
+Do not repeat these without a new reason.
+
+- **Defining the four verdicts in the summary prompt**: not proven. First run 1 better, 0 worse,
+  11 equal; second run, on corrected cases, 1 better, 1 worse, 4 equal. Not shipped.
+- **Higher reasoning effort** (`medium` and `high` against the default `none`): the discovery
+  gain was small (0.84 to 0.87-0.88 on 8 cases) and high effort more than doubled model time.
+  Six early analysis cases were mixed (2 better, 3 worse). Not adopted.
+- **Traps**: every corrected trap case was avoided. There is little left to gain there.
+- **Open, seen in several cases**: the total trading cost stays empty although every part is on
+  the pages, and discovery rejects a discount bond or a fund with a recently raised payout,
+  whose return needs a calculation.
+
+Several early failures were mistakes in the cases, not in the agent (contradicting figures, a
+loss outside the stated period). Read the agent's reasons before trusting a new case family.
+
+## Limits
+
+- Invented pages are cleaner than the real web. The check covers judgement and arithmetic, not
+  whether the live search finds the right page.
+- Case families repeat, so over many cycles the agent can still adapt to them. Add private
+  families every few months, especially from real mistakes.
+- The 5% error limit holds per change. Over many cycles some useless changes will pass.
+- Private families are sealed from the Codex agents by the sandbox. For the Claude critic the
+  same is a tool rule, which is weaker.
+
+## Useful commands
+
+```sh
+PYTHONPATH=src:. python3 -m selfimprove.outcomes          # what happened after each verdict
+PYTHONPATH=. python3 -m selfimprove.fullbench compare --base v0.52.0 --cand . --kind discovery --size 12
+```
+
+The second one makes real, billable model calls.
 
 ## Sources
 
-- [Reward Hacking in Self-Improving Code Agents (ICLR 2026)](https://iclr.cc/virtual/2026/10018648)
-- [SpecBench: Measuring Reward Hacking in Long-Horizon Coding Agents](https://arxiv.org/html/2605.21384v1)
-- [Truthgate: Checking Coding Agents Against a Record They Cannot Edit](https://arxiv.org/pdf/2611.23335)
-- [Darwin Gödel Machine (ICLR 2026)](https://arxiv.org/abs/2505.22954) and [The Register coverage](https://www.theregister.com/2025/06/02/self_improving_ai_cheat/)
-- [Ouroboros: Reviewed Core Evolution](https://arxiv.org/abs/2608.08311)
-- [What Improves, Who Drives It: Roadmap Towards Reliable RSI](https://arxiv.org/abs/2611.37168)
+- [SAGE: accept, reject or abstain on self-edits](https://arxiv.org/pdf/2609.36043) *
+- [RRSI: regularised recursive self-improvement](https://arxiv.org/pdf/2609.24972v1) *
+- [PACE: anytime-valid acceptance](https://arxiv.org/html/2606.08106)
+- [AIDE²: private score for acceptance](https://arxiv.org/html/2609.26457v1)
+- [Audit of harness tampering](https://arxiv.org/html/2609.00069v1)
+- [HarnessDev: feedback against held-out scores](https://arxiv.org/html/2609.01437v1)
+- [ModularRSI](https://arxiv.org/html/2609.14857v2), [GEPA](https://arxiv.org/abs/2507.19457)
 - [LLM Evaluators Recognize and Favor Their Own Generations](https://arxiv.org/abs/2404.13076)
-- [LLM-as-a-Judge guide (FutureAGI)](https://futureagi.com/glossary/llm-as-a-judge/)
-- [LLM Evaluation in Production (Fora Soft)](https://www.forasoft.com/blog/article/llm-app-evaluation-production-2026)

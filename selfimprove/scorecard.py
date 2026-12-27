@@ -2,9 +2,10 @@
 
 Scores what can be checked without a model: are the key figures filled in, are they
 grounded in the research notes (a figure the notes do not contain earns nothing), how
-many distinct and primary sources back the report, how much is left "unknown", and is
-the summary complete and valid. Cycles may not change this file, so they cannot change
-how their own work is graded.
+many distinct and primary sources back the report, and is the summary complete and valid.
+This only monitors live research; it does not decide releases (gate.py does), because it
+measures form, not whether the analysis is right. "unknown" is counted but costs nothing:
+penalising it would reward invented figures.
 """
 
 import json
@@ -20,8 +21,8 @@ AGGREGATORS = ('canstar', 'finder.com', 'mozo', 'ratecity', 'yahoo', 'investing.
                'reddit', 'wikipedia', 'fool.com', 'stockanalysis', 'dividendmax', 'digrin', 'macrotrends',
                'simplywall.st', 'marketindex', 'marketscreener', 'tradingview', 'morningstar',
                'investopedia', 'youtube', 'medium.com', 'substack', 'quora', 'nerdwallet', 'bankrate')
-WEIGHTS = {'completeness': 0.20, 'figures': 0.25, 'grounding': 0.15, 'sources': 0.10,
-           'primary': 0.10, 'unknowns': 0.10, 'open_questions': 0.10}
+WEIGHTS = {'completeness': 0.20, 'figures': 0.30, 'grounding': 0.20, 'sources': 0.10,
+           'primary': 0.10, 'open_questions': 0.10}
 TABLE = """CREATE TABLE IF NOT EXISTS quality_scores (
     id INTEGER PRIMARY KEY, idea_id INTEGER, version TEXT NOT NULL DEFAULT '',
     source TEXT NOT NULL, improvement_id INTEGER, run_tag TEXT NOT NULL DEFAULT '',
@@ -91,7 +92,6 @@ def score_report(report, notes_text):
         'grounding': (len(grounded_keys) / len(numeric)) if numeric else 0.0,
         'sources': min(len(domains), 10) / 10,
         'primary': (len(primary) / len(domains)) if domains else 0.0,
-        'unknowns': max(0.0, 1 - unknowns / 15),
         'open_questions': 1.0 if open_q <= 4 else max(0.0, 1 - (open_q - 4) / 8),
     }
     composite = 100 * sum(WEIGHTS[k] * scores[k] for k in WEIGHTS) if valid else 0.0
@@ -115,28 +115,3 @@ def record(db, idea_id, version, source, result, improvement_id=None, run_tag=''
                VALUES(?,?,?,?,?,?,?,?)""", (idea_id, version, source, improvement_id, run_tag,
                                             result['composite'], json.dumps(result), time.time()))
     db.commit()
-
-
-def mean(results):
-    values = [r['composite'] for r in results]
-    return round(sum(values) / len(values), 1) if values else None
-
-
-# The pairwise judge's instructions live here (protected) so cycles cannot tilt them.
-JUDGE_PROMPT = """You are an independent reviewer of investment research summaries for a
-conservative private investor in Australia. For each reference idea below there are two
-executive summaries, A and B, produced by two versions of the same research agent from
-the SAME research notes. The order is random; do not assume either is newer.
-
-Files (read them): {cycle_dir}/judge_<idea>_A.json and {cycle_dir}/judge_<idea>_B.json
-for ideas: {items}. The research notes they were written from are in the database and
-summarised in {cycle_dir}/bench.md; you may open the notes via the summaries' sources.
-
-Judge each pair on: factual accuracy and internal consistency of the numbers; whether
-every figure is backed by the notes; honesty about risks, worst cases and unknowns; a
-verdict that follows from the evidence; clarity and usefulness for a decision. Longer is
-not better. Do not reward confident tone or filled-in fields that the evidence does not
-support.
-
-Answer with one line per idea, exactly in this form, then one short paragraph overall:
-IDEA <id>: A | B | TIE - <one-sentence reason>"""

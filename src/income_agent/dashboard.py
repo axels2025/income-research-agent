@@ -33,21 +33,6 @@ DEFAULT_PORT = 8767
 APP_ID = 'income-desk'
 
 
-def quality_for(db, improvement_id, base_version):
-    """Held-out quality check of a cycle (written by the supervisor): live vs candidate mean."""
-    try:
-        cand = db.execute("""SELECT avg(composite), count(*) FROM quality_scores WHERE source='bench'
-            AND improvement_id=? AND run_tag='candidate'""", (improvement_id,)).fetchone()
-        base = db.execute("""SELECT avg(composite) FROM quality_scores WHERE source='bench'
-            AND run_tag='baseline' AND version=?""", (base_version or '',)).fetchone()
-    except sqlite3.OperationalError:  # table appears with the first quality check
-        return None
-    if not cand or not cand[1]:
-        return None
-    return {'candidate': round(cand[0], 1), 'live': round(base[0], 1) if base and base[0] is not None else None,
-            'ideas': cand[1]}
-
-
 def snapshot(db, config):
     ideas = [
         idea_dict(r)
@@ -96,9 +81,8 @@ def snapshot(db, config):
         item = {k: r[k] for k in ('id', 'version', 'base_version', 'status', 'step', 'headline', 'summary',
                                   'expected_effect', 'evaluated_idea_id', 'review_idea_id', 'decision',
                                   'error', 'commit_sha', 'started_at', 'deployed_at', 'reviewed_at',
-                                  'kind', 'trigger', 'retry_after')}
+                                  'kind', 'trigger', 'retry_after', 'evidence')}
         item['changes'] = json.loads(r['changes'] or '[]')
-        item['quality'] = quality_for(db, r['id'], r['base_version'])
         improvements.append(item)
     return {
         'version': __version__,

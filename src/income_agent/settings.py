@@ -1,6 +1,7 @@
 """Validated, non-secret configuration. Secrets come from the environment only."""
 
 from pathlib import Path
+import re
 import tomllib
 
 RUNTIME_DEFAULTS = dict(
@@ -32,6 +33,11 @@ def load_settings(path):
     runtime.setdefault('backend', 'codex')
     if runtime['backend'] not in {'codex', 'none'}:
         raise ValueError('runtime.backend must be codex or none')
+    # Empty means the Codex CLI's built-in default, which can change with a CLI update.
+    for key, pattern in (('model', r'[\w.:-]*'), ('reasoning_effort', r'(minimal|low|medium|high|xhigh)?')):
+        value = runtime.setdefault(key, '')
+        if not isinstance(value, str) or not re.fullmatch(pattern, value):
+            raise ValueError(f'runtime.{key} is not valid')
     runtime.setdefault('web_search', True)
     if not isinstance(runtime['web_search'], bool):
         raise ValueError('runtime.web_search must be a boolean')

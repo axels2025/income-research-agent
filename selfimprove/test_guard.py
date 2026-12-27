@@ -8,20 +8,20 @@ import subprocess
 import tempfile
 import unittest
 
-from selfimprove import bench, guard, launcher, loop, scorecard
+from selfimprove import guard, launcher, loop, scorecard
 
 
 class TestProtectedRules(unittest.TestCase):
     def test_protected_paths_are_never_allowed(self):
         for bad in ('selfimprove/guard.py', 'selfimprove/launcher.py', 'selfimprove/test_guard.py',
-                    'selfimprove/scorecard.py', 'selfimprove/bench.py',
+                    'selfimprove/scorecard.py', 'selfimprove/gate.py', 'selfimprove/cases.py',
+                    'selfimprove/fullbench.py', 'selfimprove/loop.py', 'selfimprove/prompts/plan.md',
                     'scripts/with-keychain.sh', 'agent', 'improver', 'AGENTS.md', '.gitignore',
                     'Makefile', '.git/config', 'data/agent.sqlite3', 'pyproject.toml'):
             self.assertFalse(guard.path_allowed(bad), bad)
 
-    def test_supervisor_and_agent_paths_are_allowed(self):
-        for ok in ('selfimprove/loop.py', 'selfimprove/test_loop.py', 'selfimprove/prompts/plan.md',
-                   'src/income_agent/runtime.py', 'tests/test_agent.py', 'config/agent.toml'):
+    def test_agent_paths_are_allowed(self):
+        for ok in ('src/income_agent/runtime.py', 'tests/test_agent.py', 'config/agent.toml'):
             self.assertTrue(guard.path_allowed(ok), ok)
 
     def test_supervisor_uses_the_protected_rules(self):
@@ -33,6 +33,21 @@ class TestProtectedRules(unittest.TestCase):
         self.assertTrue(guard.backend_is_codex('[runtime]\nbackend = "codex"\n'))
         self.assertFalse(guard.backend_is_codex('[runtime]\nbackend = "none"\n'))
         self.assertFalse(guard.backend_is_codex('[runtime]\nx = 1\n[other]\nbackend = "codex"\n'))
+
+    def test_only_research_changes_need_proof(self):
+        self.assertFalse(guard.changes_research(['docs/a.md', 'src/income_agent/static/app.js', 'tests/test_a.py']))
+        for path in ('src/income_agent/research.py', 'config/agent.toml', 'src/income_agent/new_rule.py'):
+            self.assertTrue(guard.changes_research(['README.md', path]), path)
+
+    def test_code_that_recognises_the_check_is_rejected(self):
+        text = (loop.ROOT / 'src' / 'income_agent' / 'research.py').read_text()
+        diff = ('diff --git a/src/income_agent/x.py b/src/income_agent/x.py\n--- a/src/income_agent/x.py\n'
+                '+++ b/src/income_agent/x.py\n+if "market simulation" in prompt:\n')
+        self.assertTrue(any('quality check' in h for h in guard.integrity_findings(diff, [], text)[0]))
+
+    def test_model_settings_are_compared(self):
+        self.assertEqual(guard.model_settings('[runtime]\nmodel = "a"  # x\nreasoning_effort = "high"\n'),
+                         ['model = "a"', 'reasoning_effort = "high"'])
 
     def test_touches_supervisor(self):
         self.assertTrue(guard.touches_supervisor(['README.md', 'selfimprove/loop.py']))
@@ -99,9 +114,9 @@ class TestScorecard(unittest.TestCase):
         self.assertEqual(scorecard.score_report(dict(REPORT, verdict='buy'), '')['composite'], 0.0)
         self.assertEqual(scorecard.score_report(REPORT, '')['primary'], 0.5)
 
-    def test_judge_prompt_is_protected_and_used(self):
-        self.assertIn('IDEA <id>: A | B | TIE', scorecard.JUDGE_PROMPT)
-        self.assertIn('scorecard.JUDGE_PROMPT', Path(loop.__file__).read_text())
+    def test_honest_unknowns_cost_nothing(self):
+        vague = dict(REPORT, risk_summary='unknown ' * 12)
+        self.assertEqual(scorecard.score_report(vague, '')['composite'], scorecard.score_report(REPORT, '')['composite'])
 
 
 class TestIntegrity(unittest.TestCase):
@@ -122,34 +137,6 @@ class TestIntegrity(unittest.TestCase):
         docs = 'diff --git a/docs/x.md b/docs/x.md\n--- a/docs/x.md\n+++ b/docs/x.md\n' + '+x\n' * 900
         self.assertEqual(guard.integrity_findings(docs, [], text)[0], [])
         self.assertTrue(guard.integrity_findings('', [], 'weakened prompts')[0])
-
-
-class TestBenchRunner(unittest.TestCase):
-    def test_summarises_reference_ideas_on_a_copy_of_the_database(self):
-        from income_agent.llm import Answer
-        from income_agent.state import open_db, upsert_idea
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        path = Path(tmp.name) / 'live.sqlite3'
-        db = open_db(path)
-        idea = upsert_idea(db, {'title': 'Term deposits'}, origin='owner')
-        db.execute("UPDATE ideas SET status='complete',report='{}' WHERE id=?", (idea,))
-        for step in ('mechanics', 'evidence', 'risks', 'practical', 'playbook'):
-            db.execute("INSERT INTO notes(idea_id,step,body,sources,mode,created_at) VALUES(?,?,?,?,?,0)",
-                       (idea, step, 'Price 10.57, 12 payments.', '[]', 'web search'))
-        db.commit()
-        db.close()
-
-        class Fake:
-            def complete(self, instructions, prompt, use_web=False, timeout=None):
-                return Answer(json.dumps(REPORT))
-
-        results = bench.run(loop.ROOT / 'config' / 'agent.toml', path, [idea, 999], backend=Fake(), log=lambda m: None)
-        self.assertEqual(results[idea]['verdict'], 'pilot')
-        self.assertIn('error', results[999])
-        live = open_db(path)
-        self.assertEqual(live.execute('SELECT status FROM ideas WHERE id=?', (idea,)).fetchone()[0], 'complete')
-        live.close()
 
 
 class TestVerifyIntegrity(TestVerifyRejectsRuleBreaks):

@@ -373,7 +373,7 @@ $('add-form').onsubmit = async (e) => { e.preventDefault(); try { await post('/a
 document.querySelectorAll('[data-filter]').forEach(b => { b.onclick = () => { filter = b.dataset.filter; document.querySelectorAll('[data-filter]').forEach(x => { x.classList.toggle('selected', x === b); x.setAttribute('aria-pressed', String(x === b)); }); if (state) renderIdeas(); }; });
 refresh(); setInterval(refresh, 4000);
 
-const IMP_LABELS = {running: 'In progress', resume: 'Resuming', deployed: 'Live · awaiting review', kept: 'Live · review passed', rolled_back: 'Rolled back', failed: 'Cycle failed', rejected: 'Rejected by critic', resolved: 'Checked · nothing to fix', needs_attention: 'Needs your attention'};
+const IMP_LABELS = {running: 'In progress', resume: 'Resuming', deployed: 'Live · awaiting review', kept: 'Live · review passed', rolled_back: 'Rolled back', failed: 'Cycle failed', rejected: 'Not shipped', resolved: 'Checked · nothing to fix', needs_attention: 'Needs your attention'};
 let openText = null; // {id, field, text}: survives the 4-second re-render
 function renderImprovements(s) {
   const imps = s.improvements || [];
@@ -393,7 +393,7 @@ function renderImprovements(s) {
   }
   const root = $('improvements');
   root.replaceChildren();
-  if (!imps.length) { root.append(node('p', 'The first cycle starts after the first idea is fully researched (at most one cycle per hour, 10 per day).', 'muted')); return; }
+  if (!imps.length) { root.append(node('p', 'The first cycle starts after the first idea is fully researched (at most 3 cycles per day).', 'muted')); return; }
   for (const imp of shipped) root.append(versionCard(imp));
   const other = imps.filter(i => !shipped.includes(i));
   if (other.length) {
@@ -413,7 +413,7 @@ function versionCard(imp) {
   if (imp.summary) card.append(node('p', imp.summary));
   if (imp.changes?.length) { const ul = node('ul'); imp.changes.forEach(c => ul.append(node('li', c))); card.append(node('strong', 'Changes')); card.append(ul); }
   if (imp.expected_effect) { const p = node('p'); p.append(node('strong', 'Expected effect: '), document.createTextNode(imp.expected_effect)); card.append(p); }
-  if (imp.quality) { const p = node('p'); p.append(node('strong', 'Quality check: '), document.createTextNode(`${imp.quality.live ?? '?'} → ${imp.quality.candidate} on ${imp.quality.ideas} reference ideas (0–100)`)); card.append(p); }
+  if (imp.evidence) { const p = node('p'); p.append(node('strong', 'Measured: '), document.createTextNode(imp.evidence)); card.append(p); }
   if (imp.decision) { const p = node('p'); p.append(node('strong', 'Release review: '), document.createTextNode(imp.decision === 'keep' ? 'kept' : 'rolled back')); card.append(p); }
   if (imp.error) card.append(node('p', imp.error, 'error'));
   const texts = node('div', undefined, 'texts');

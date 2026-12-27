@@ -37,7 +37,8 @@ def env():
 
 def self_check():
     """None when the live supervisor code imports and its tests pass; else the error."""
-    cmd = [sys.executable, '-m', 'unittest', '-q', 'selfimprove.test_guard', 'selfimprove.test_loop']
+    cmd = [sys.executable, '-m', 'unittest', '-q', 'selfimprove.test_guard', 'selfimprove.test_loop',
+           'selfimprove.test_gate']
     try:
         result = subprocess.run(cmd, cwd=ROOT, env=env(), capture_output=True, text=True, timeout=600)
     except subprocess.TimeoutExpired:

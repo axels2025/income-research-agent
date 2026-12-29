@@ -98,7 +98,8 @@ class FakeBackend:
                 self.fail_figures -= 1
                 raise llm.ModelError('HTTP 500 from model')
             return Answer(self.figures_note, [], use_web)
-        if 'Reply with only a JSON object:\n{"ideas"' in prompt:
+        if any('Reply with only a JSON object:\n{"' + key + '"' in prompt
+               for key in ('ideas', 'screened')):
             return Answer('```json\n' + json.dumps(DISCOVERY) + '\n```', [], use_web)
         if instructions.endswith('}') or '<research_notes>' in prompt:
             return Answer(json.dumps(self.summary))
@@ -520,6 +521,28 @@ class TestDiscoveryRequests(Base):
 
 
 class TestPipeline(Base):
+    def test_discovery_persists_calculations_in_one_call(self):
+        backend = FakeBackend()
+        worker = self.worker(backend)
+        screened = [
+            dict(name='Harbour issue', market='Bonds', url='https://example.org/harbour',
+                 calc='Quoted maturity yield 6.1%, running 4.4%', outcome='returned',
+                 reason='Review credit exposure'),
+            dict(name='Valley units', market='Trusts', url='https://example.org/valley',
+                 calc='Regular 0.84 / 28 = 3%', outcome='rejected',
+                 reason='-A$814/yr vs cash, no sourced compensation'),
+        ]
+        idea = dict(title=screened[0]['name'], score=7, prerequisite_status='none')
+        enqueue(self.db, 'discover', 'search', 'discover:calculations')
+        self.db.commit()
+        with mock.patch.dict(DISCOVERY, dict(screened=screened, ideas=[idea]), clear=True):
+            worker.run_task(claim(self.db, 600, 3))
+        result, = self.db.execute("SELECT result FROM tasks WHERE kind='discover'").fetchone()
+        self.assertEqual(json.loads(result)['screened'], screened)
+        self.assertEqual(dict(self.db.execute('SELECT title,score FROM ideas')), {idea['title']: 7})
+        self.assertEqual(len(backend.calls), 1)
+        self.assertEqual(calls_today(self.db), 1)
+
     def test_full_pipeline_discovers_researches_one_idea_and_summarises(self):
         backend = FakeBackend()
         w = self.worker(backend)

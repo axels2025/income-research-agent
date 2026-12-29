@@ -430,6 +430,9 @@ tests must not need the network, and `./agent worker --once` is live, billable w
 
 ## Troubleshooting
 
+- **`make check` cannot find Node.js**. The supervisor may inherit a different `PATH`
+  from your terminal. Include the Node binary directory in its persistent launch
+  environment, restart it and verify `make check` there before paid work starts.
 - **Nothing is researched**: check the dashboard's Pause button and `./agent status`;
   `./agent doctor` reports a missing Codex CLI or API key.
 - **"Port 8767 is already served by another Income Desk dashboard"**: an old dashboard

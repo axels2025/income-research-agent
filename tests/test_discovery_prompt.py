@@ -11,6 +11,33 @@ def config(n=8):
 
 
 class TestDiscoveryPrompt(unittest.TestCase):
+    def test_calculation_precedes_screening_and_scoring(self):
+        for web in (True, False):
+            with self.subTest(web=web):
+                prompt = research.discovery_prompt(config(), '', [], web)
+                rules, schema = prompt.split('Reply with only a JSON object:\n')
+                calculation, selection = rules.split('Filter by cadence and comparison yield vs hurdle')
+                for phrase in ('log comparison yield in calc', 'Missing inputs unknown',
+                               'clean price P', 'face F', 'annual coupon C', 'years T',
+                               'dated exact yield to maturity at P',
+                               'label (C+(F-P)/T)/((F+P)/2) approximate',
+                               'pull to face', 'label flat reference rate',
+                               'lower applicable maturity/call yield',
+                               'running income C/P separately from redemption',
+                               'trailing regular income/price', 'rises or cuts',
+                               'declared new regular level or consecutive matching payments',
+                               'Omit specials and capital returns',
+                               'entry/spread/exit costs over 3 years unless longer required',
+                               'remaining term (no exit cost at redemption)'):
+                    self.assertIn(phrase, calculation)
+                scoring = selection.split('Score 8–10', 1)[1].split('\n\n', 1)[0]
+                self.assertIn('annual gap vs cash rechecked this run (A$100,000 after tax and costs)', scoring)
+                self.assertIn('rejection prefix and 0–2 cap on logged comparison yield for securities '
+                              '(including dated bonds and notes)', scoring)
+                fields = ['"screened"', '"calc"', '"outcome"', '"ideas"', '"score"']
+                positions = [schema.index(field) for field in fields]
+                self.assertEqual(positions, sorted(positions))
+
     def test_shared_demand_rule(self):
         prompt = research.discovery_prompt(config(), '', [], web=True)
         for term in ('operating businesses', 'Demand unknown', 'HTTPS source in url',

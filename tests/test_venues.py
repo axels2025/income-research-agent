@@ -91,6 +91,23 @@ class VenueTests(unittest.TestCase):
         item, = screening_log([row])
         self.assertEqual([len(item[k]) for k in ('name', 'market', 'reason')], [100, 60, 160])
 
+    def test_optional_calculation_preserves_rejection_and_validation(self):
+        from income_agent.research import screening_log
+        prefix = '-A$863/yr vs cash, no sourced compensation'
+        row = dict(name='Example', market='Exchange', url='https://example.org/security',
+                   outcome='rejected', reason=prefix)
+        self.assertEqual(screening_log([row]), [row])
+        for calc in (None, 42, [], {}, '', ' \n\t'):
+            with self.subTest(calc=calc):
+                self.assertEqual(screening_log([dict(row, calc=calc)]), [row])
+        long = dict(row, calc='  annual\n  payment\t' + 'x'*200, reason=prefix + 'y'*200)
+        item, = screening_log([long])
+        self.assertEqual(item['calc'], ('annual payment ' + 'x'*200)[:160])
+        self.assertEqual(item['reason'], long['reason'][:160])
+        for field in row:
+            with self.subTest(field=field):
+                self.assertEqual(screening_log([dict(long, **{field: ' '})]), [])
+
     def test_discovery_selection_from_supplied_scores(self):
         self.worker.ask.return_value.text = json.dumps({'ideas': [
             dict(title='SCI', score=2),

@@ -72,6 +72,19 @@ For all research changes: no additional critical failure (recommending a trap) a
 in the other kind of work. For improvements, prompts may grow by at most 2% plus 1% per 0.01 of
 gain. An improvement that is not ahead after half the cases stops there.
 
+**Cycle 108 release review.** The discovery change runs through the repair route.
+A pass means only “not clearly worse”. Read the cycle's `bench.md` and recommend
+rollback unless discovery gains at least 0.02 with p ≤ 0.10, prompt growth is at
+most 2% and there are no new critical failures. Require the fresh confirmation
+described above for proof of improvement. Missing evidence leaves the change
+unproven. If no discovery run screened relevant securities, record the live effect
+as unexercised.
+
+The supervisor's launch `PATH` omitted Node. Restarting cleared the immediate
+failure, but this cycle cannot prevent recurrence. The owner should persist the
+Node directory in the supervisor's launch `PATH` and add a Node check before
+paid work starts.
+
 In simulation, useless changes shipped in at most 6% of trials (`test_gate.py`).
 
 ### Choosing what to work on

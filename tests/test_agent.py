@@ -231,6 +231,157 @@ class TestDecisionFigures(Base):
                 self.assertEqual('zero-remittance stress' in prompt, eligible)
 
 
+class TestResearchSize(Base):
+    def measure(self, length):
+        # Seven calls including system text, measured before scoping. Analysis
+        # prompts and profile are identical for v0.54.0 and v0.55.0.
+        for title, category, short, full, typical_passive in [
+                ('Bank term deposit', 'fixed income', 56267, 164229, True),
+                ('Listed bond fund (ASX: BND)', 'fixed income', 57254, 165216, True),
+                ('Quarterly dividend shares (NYSE: ABC)', 'dividends', 63284, 171246, True),
+                ('VICI Properties REIT (NYSE: VICI)', 'real assets', 59054, 167016, False),
+                ('Owner-operated laundromat', 'business', 56295, 164257, False)]:
+            with self.subTest(title=title):
+                calls = []
+                notes = [key.ljust(length, chr(65+i)) for i, key in enumerate(research.STEP_KEYS)]
+
+                def complete(instructions, prompt, use_web, **kwargs):
+                    calls.append((instructions, prompt))
+                    if len(calls) == 7:
+                        return Answer(json.dumps(SUMMARY))
+                    body = notes[len(calls)-1]
+                    if len(calls) == 6:
+                        body += ('\n```json\n{"policy_rate_pct":{"value":4,"source":"https://bank.example/r",'
+                                 '"as_of":"2026-11-01"}}\n```')
+                    return Answer(body)
+
+                worker = self.worker(mock.Mock(complete=complete))
+                with self.db:
+                    ident = upsert_idea(self.db, dict(title=title, category=category))
+                    set_idea_status(self.db, ident, 'researching')
+                    worker.enqueue_step(ident, title, 0)
+                for _ in range(7):
+                    worker.run_task(claim(self.db, 1800, 3))
+                self.assertEqual(get_idea(self.db, ident)['status'], 'complete')
+                self.assertEqual(len(calls), 7)
+                self.assertIn('<key_figures>', calls[-1][1])
+                for i, (system, prompt) in enumerate(calls):
+                    self.assertIn('Never invent', system)
+                    self.assertEqual('Small and semi-passive businesses' in system, category == 'business')
+                    for j, note in enumerate(notes):
+                        limit = 9000 if i == 6 else 4000
+                        self.assertEqual(note[:limit] in prompt, j < i and i != 1)
+                        if len(note) > limit:
+                            self.assertNotIn(note[:limit+1], prompt)
+                size = sum(len(system) + len(prompt) for system, prompt in calls)
+                baseline = short if length == 100 else full
+                self.assertLess(size, baseline)
+                if typical_passive:
+                    self.assertGreaterEqual(baseline - size, 12000)
+                    self.assertLessEqual(size, baseline * 0.93)
+
+    def test_short_notes(self):
+        self.measure(100)
+
+    def test_full_notes(self):
+        self.measure(10000)
+
+
+class TestResearchScope(Base):
+    def prompt(self, idea, stage):
+        return research.step_prompt(self.config, idea, stage, [], '', True)
+
+    def test_affo_blocks_and_independent_transcriptions(self):
+        for idea, enabled in [
+                (dict(title='VICI Properties (NYSE: VICI)'), True),
+                (dict(title='American Tower (NYSE: AMT)', summary='Tower rents'), True),
+                (dict(title='Issuer', category='real assets'), True),
+                (dict(title='Issuer', category='REIT'), True),
+                (dict(title='Issuer', summary='Real estate investment trust'), True),
+                (dict(title='DHA lease'), True),
+                (dict(title='Digital Realty'), True),
+                (dict(title='Term deposit'), False),
+                (dict(title='Floating-rate bond ETF'), False),
+                (dict(title='Operating company dividend shares'), False)]:
+            with self.subTest(idea=idea):
+                mechanics = self.prompt(idea, 'mechanics')
+                evidence = research.step_prompt(self.config, idea, 'evidence',
+                                                [dict(step='mechanics', body='secret first result')], '', True)
+                self.assertNotIn('secret first result', evidence)
+                self.assertEqual(research.affo.FORMAT in mechanics, enabled)
+                self.assertEqual('latest issuer supplement' in mechanics, enabled)
+                self.assertEqual(research.affo.EVIDENCE_FORMAT in evidence, enabled)
+                self.assertEqual('distinct earlier issuer supplement' in evidence, enabled)
+        self.assertIn(research.dividend_coverage.FORMAT,
+                      self.prompt(dict(title='Operating company dividend shares'), 'evidence'))
+
+    def test_owner_scope_and_discovery_profile(self):
+        self.config['profile']['constraints'].append('Keep this general rule')
+        full = research.instructions(self.config)
+        self.assertIn('Small and semi-passive businesses', full)
+        for title in ('Term deposit', 'Dividend ETF', 'Bond fund', 'Floating-rate note',
+                      'Common shares', 'VICI (NYSE: VICI)', 'Tower rent (NYSE: AMT)',
+                      'Issuer (Nasdaq: ABC)', 'Savings ETF', 'Mortgage bond fund'):
+            idea = dict(title=title)
+            self.assertNotIn('For material owner work', self.prompt(idea, 'practical'), title)
+            self.assertNotIn('Reuse the practical', self.prompt(idea, 'playbook'), title)
+            self.assertNotIn('For material owner work', research.summary_prompt(idea, [])[0], title)
+            self.assertIn('Keep this general rule', research.instructions(self.config, idea))
+        for title in ('DHA lease', 'Airbnb rental with deposit', 'Parkhound driveway',
+                      'Mortgage offset', 'Household battery contract', 'Share your car',
+                      'Owner-operated business', 'Solar savings', 'Unknown income source'):
+            idea = dict(title=title)
+            self.assertEqual(research.instructions(self.config, idea), full)
+            self.assertIn('For material owner work', self.prompt(idea, 'practical'), title)
+            self.assertIn('Reuse the practical', self.prompt(idea, 'playbook'), title)
+            self.assertIn('For material owner work', research.summary_prompt(idea, [])[0], title)
+
+    def test_profile_constraint_types(self):
+        path = self.dir / 'profile.toml'
+        prefix = '[runtime]\nlease_seconds = 1800\n[profile]\nconstraints = '
+        path.write_text(prefix + '["Always", {owner_work = "Sometimes"}]')
+        config = load_settings(path)
+        self.assertIn('Constraint: Sometimes', research.instructions(config))
+        self.assertIn('Constraint: Always', research.instructions(config, dict(title='Fund')))
+        for bad in ('{owner_work = 1}', '{unknown = "text"}'):
+            path.write_text(prefix + f'[{bad}]')
+            with self.assertRaisesRegex(ValueError, 'profile.constraints'):
+                load_settings(path)
+
+    def test_figures_scope_and_shared_rules(self):
+        for title, deposit in [('Term deposits', True), ('High interest savings account', True),
+                               ('Savings ETF', False), ('Mortgage offset', False),
+                               ('Fixed income fund', False), ('Unknown', False)]:
+            prompt = self.prompt(dict(title=title), 'figures')
+            for phrase in ('second_basis', 'Distribution exception', 'skipped_months',
+                           'effective duration', 'excluding one-off', 'ex-date has passed'):
+                self.assertEqual(phrase in prompt, not deposit, title)
+            for phrase in ('documented_costs', 'round_trip_cost_pct', 'cash_benchmark.tiers',
+                           'ongoing, unconditional', 'policy_rate_pct', 'never estimate'):
+                self.assertIn(phrase, prompt)
+            if deposit:
+                self.assertIn('withdrawal_condition', prompt)
+        self.assertIn('benefit_tax_treatment', self.prompt(dict(title='Mortgage offset'), 'figures'))
+        mixed = self.prompt(dict(title='Savings account vs bond fund'), 'figures')
+        self.assertIn('withdrawal_condition', mixed)
+        self.assertIn('skipped_months', mixed)
+        fund = self.prompt(dict(title='Bond ETF'), 'figures')
+        self.assertNotIn('withdrawal_condition', fund)
+        self.assertNotIn('benefit_tax_treatment', fund)
+
+    def test_summary_units_and_sources(self):
+        for figures in (None, research.parse_figures(FIGURES_NOTE)):
+            task, _ = research.summary_prompt(dict(title='Fund'), [], figures)
+            for key in (*research.TR_NUMERIC, research.TRAILING, research.RUN_RATE,
+                        'quote_units_per_profile_currency', 'input_sources', 'round_trip_cost_pct'):
+                self.assertIn(f'"{key}"', task)
+            for phrase in ('ex-date has passed', 'never estimate', 'dollars, not cents',
+                           'never mix periods', 'already include collateral interest',
+                           'never compare pre-tax income with cash', 'null if incomplete'):
+                self.assertIn(phrase, task)
+            self.assertNotIn('paid in the last 12 months', task)
+
+
 class TestOwnerEconomics(Base):
     def test_practical_note_windows(self):
         idea = dict(title='Rent a spare garage', category='other')
@@ -277,8 +428,8 @@ class TestForex(Base):
             self.assertIn("constant latest-payment equivalents", str(parts))
             hashes.append(hashlib.sha256(json.dumps(parts).encode()).hexdigest())
         self.assertEqual(hashes, [
-            '085a98857f5d56bd9cdd4d2ac40eff33be686ef70fe578a37eae31eab29f5f87',
-            'f5854f88dc3ca5bd8ed86abf485f5ae2f029c918f4c301696d8e7087b399b01c'])
+            'b52554f69d1d185cb48096edf66286222d10c83cf77d6c04503b50fe16ef6876',
+            '6c328b189c277fda8836d3812835522e703835f947573f5336a0bdceee527e99'])
 
     def test_forex_isolation(self):
         from income_agent import forex

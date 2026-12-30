@@ -287,7 +287,7 @@ class Worker:
                     f'summarize:{idea_id}', idea_id, priority=40)
 
     # ---- model ------------------------------------------------------------------
-    def ask(self, task, prompt, use_web, extra_instructions='', timeout=None):
+    def ask(self, task, prompt, use_web, extra_instructions='', timeout=None, idea=None):
         if self.backend is None:
             raise Blocked('Model backend is disabled (runtime.backend = "none")')
         use_web = use_web and self.web_enabled()
@@ -301,7 +301,7 @@ class Worker:
                 event(self.db, 'web_search', 'Attempting live search recovery',
                       task['idea_id'], task['id'])
         try:
-            instructions = research.instructions(self.config)
+            instructions = research.instructions(self.config, idea)
             if extra_instructions:
                 instructions += '\n\n' + extra_instructions
             kwargs = {'timeout': timeout} if timeout else {}
@@ -393,7 +393,7 @@ class Worker:
         web = self.web_enabled()
         items = [] if web else self.headlines([f'{idea["title"]} {research.STEPS[research.STEP_KEYS.index(step)][1]}', idea['title']])
         answer = self.ask(task, research.step_prompt(
-            self.config, idea, step, prior, sources.digest(items, 25), web), use_web=web)
+            self.config, idea, step, prior, sources.digest(items, 25), web), use_web=web, idea=idea)
         cited = clean_sources(answer.citations + research.sources_from_text(answer.text)
                               + [{'url': i['url'], 'title': i['title']} for i in items[:10]])
         with self.db:
@@ -418,7 +418,7 @@ class Worker:
         figures_note = next((n for n in notes if n['step'] == 'figures'), None)
         figures = research.parse_figures(figures_note['body']) if figures_note else {}
         extra, data = research.summary_prompt(idea, notes, figures, self.config['profile'])
-        answer = self.ask(task, data, use_web=False, extra_instructions=extra)
+        answer = self.ask(task, data, use_web=False, extra_instructions=extra, idea=idea)
         all_sources = [s for n in notes for s in n['sources']]
         report = research.parse_summary(answer.text, all_sources, self.config['profile'], idea,
                                         figures)

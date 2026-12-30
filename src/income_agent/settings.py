@@ -48,7 +48,13 @@ def load_settings(path):
     profile.setdefault('risk_tolerance', 'conservative')
     profile.setdefault('goal', 'Reliable monthly or quarterly income with capital preservation')
     profile.setdefault('capital', 'Not specified')
-    profile.setdefault('constraints', [])
+    constraints = profile.setdefault('constraints', [])
+    if not isinstance(constraints, list) or any(
+        not (isinstance(c, str) or (isinstance(c, dict) and set(c) == {'owner_work'}
+                                    and isinstance(c['owner_work'], str)))
+        for c in constraints
+    ):
+        raise ValueError('profile.constraints must list strings or owner_work text')
     profile.setdefault('marginal_tax_rate', 0.32)
     profile.setdefault('tax_rates_for_sensitivity', [0.0, 0.32, 0.47])
     assets = profile.setdefault('owned_assets', [])

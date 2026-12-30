@@ -240,7 +240,7 @@ Everything non-secret is in `config/agent.toml`:
 
 | Section | What to set |
 | --- | --- |
-| `[profile]` | Jurisdiction (tax research), currency, risk tolerance, goal, capital, constraints, marginal tax rate. Appears in every prompt, so set it to your situation. Defaults: Australia, AUD, conservative. Optional `owned_assets = []` lists confirmed assets as short strings. Empty means unknown. Avoid sensitive details. Queue previously capped ideas manually after confirmation. |
+| `[profile]` | Jurisdiction (tax research), currency, risk tolerance, goal, capital, constraints, marginal tax rate. Defaults to Australia, AUD and conservative risk. Plain text constraints appear in every prompt. Mark a business checklist with `{ owner_work = "..." }` to include it in discovery and research unless the idea is clearly passive. Optional `owned_assets = []` lists confirmed assets as short strings. Empty means unknown. Avoid sensitive details. Queue previously capped ideas manually after confirmation. |
 | `[runtime]` | `backend = "codex"`, `model` and `reasoning_effort` (empty = the Codex CLI's built-in default, which can change with an update; only the owner changes these), web search, worker interval, `discovery_hours` (8 = 3× a day), `max_model_calls_per_day` (0 = no cap), retries, lease, model and discovery timeouts. |
 | `[discovery]` | Themes, seed ideas, news queries, extra RSS feeds, `baseline_ideas` (always researched first and shown on top). |
 | `[notify]` | `per_idea`, `per_idea_verdicts` (default `["pursue", "pilot"]`), `daily_digest`, `daily_digest_hour`. |

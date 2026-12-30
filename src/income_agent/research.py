@@ -43,6 +43,136 @@ def _funding_check(idea):
         'monitoring threshold for kill_criteria (no universal safe level) with current reading.')
 
 
+def _figures_task(kind=None):
+    price = (
+        '- price: latest unit price or NAV, with its date.\n'
+        'Add tier "primary" to price when sourced directly. Price exception to the aggregator '
+        'rule: only for the latest unadjusted closing price of an exchange-listed security '
+        'when no exchange or issuer page shows a dated close, use tier "secondary". '
+        'Never use Adj Close, intraday quotes or conflicting primary evidence. Inside price '
+        'give value (number), source (https), as_of (YYYY-MM-DD), security (exchange:ticker), '
+        'currency (ISO matching quote_currency), basis ("unadjusted_close") and repeat all six '
+        'with second_ prefixes for a different vendor domain. Cite both actual observations '
+        'for the same listing, currency and trading date within the last seven days.\n'
+        'Keep both observations even if vendor two omits closing basis. Use second_basis '
+        '"unstated_last" with second_timestamp (displayed exchange-local HH:MM, LSE) '
+        'or second_end_of_day:true only for explicitly dated EOD data. Never infer EOD. '
+        'For conflicting primary evidence return null and explain. For listed securities '
+        'with null price give top-level price_unavailable_reason.\n'
+        '- Only for conventional unleveraged bond funds, include top-level duration from '
+        'the same issuer product page as NAV, within 31 days of today and NAV date. '
+        'Use {"kind":"effective","instrument":"bond_fund","ticker":"ticker in idea title",'
+        '"years":number,"source":"https://...","as_of":"YYYY-MM-DD"}. Omit unless issuer '
+        'reports effective duration. Never substitute maturity, spread duration or estimates.\n'
+    )
+    distributions = (
+        '- income_per_unit_trailing_12m: list the most recent distribution declarations up to '
+        'the research date, one per payment period (12 for monthly, 4 for quarterly), '
+        'including a declared payout whose ex-date has passed but which is not paid yet. Put '
+        'every counted declaration in "note" as ex-date and amount, set "count" to the number '
+        'of declarations summed, and check that count equals payments_per_year (no 13th '
+        'month, no missing quarter). For confirmed skips keep the actual smaller count and '
+        'total only with an HTTPS issuer or exchange source covering the full trailing year '
+        'through as_of (research date). Include history_type ("issuer" or "exchange"), '
+        'coverage_start (YYYY-MM-DD), payments ([[ex-date YYYY-MM-DD, amount], ...]) and '
+        'skipped_months (YYYY-MM of each missed scheduled ex-date) inside the trailing object. '
+        'For variable per-unit securities only (never fixed coupons), include these fields even '
+        'at full count, skipped_months [], and variable_distribution true. Document any change '
+        'from longer periods with regime_start (first regular ex-date) and regime_source. '
+        'List exceptional components as exceptions [{date,amount,reason,source}] within payments. '
+        'Set january_ex_date only for a documented January slot moved to December. '
+        'Use dated HTTPS issuer/exchange evidence for each adjustment, cite dates in note. '
+        'If uncertain omit variable_distribution. For incomplete history explain missing evidence in discrepancies.\n'
+        '- income_per_unit_run_rate_annual: latest regular payout x payments per year, '
+        'excluding one-off, special or year-end top-up payouts (name them in "note").\n'
+        'Distribution exception: search issuer and exchange (including ASX) announcements '
+        'first. Only if declarations are unavailable and no primary evidence conflicts, '
+        'replace the trailing object with tier "secondary", source (https), security '
+        '(exchange:ticker), currency (quote ISO), payments (list of [YYYY-MM-DD ex-date '
+        'string, numeric cash per unit, special boolean or null if uncertain]). Repeat '
+        'source, security, currency and payments with second_ prefixes for another vendor '
+        'domain. Require identical trailing-year dates and amounts within 0.005 quote units '
+        'each. Leave run rate null. Code sums and annualises only a confirmed regular latest payment.\n'
+    )
+    avoided_interest = (
+        '- Optional benefit_tax_treatment defaults to taxable. Only for avoided private '
+        'non-deductible interest use {"value":"avoided_private_cost","source":"https://...",'
+        '"as_of":"YYYY-MM-DD","note":"short tax reason for this investor"}. Prefer a tax '
+        'authority. Supply gross_cash_yield_pct and payments_per_year 0. Never use for '
+        'securities including US municipal bonds.\n'
+    )
+    savings = (
+        '- Only for monthly savings bonuses lost on withdrawals or insufficient net growth '
+        'include top-level withdrawal_condition with kind (no_withdrawals or balance_growth), '
+        'minimum_growth (monthly currency amount), interest_counts_toward_growth (boolean), '
+        'fallback_rate_pct (annual percent for failed month), source (issuer https URL), '
+        'as_of (YYYY-MM-DD). Use null for unknown or inapplicable fields. Verify comparison '
+        'dates and credit timing. Omit for deposit-only rules allowing immediate withdrawal.\n'
+    )
+    return (
+        'Build a verified data sheet of the numbers the calculator needs. Search the web for '
+        'each figure and rank sources: issuer distribution notices and factsheets, exchange '
+        'pages, and bank or central-bank pages first; use aggregator sites (yield trackers, '
+        'broker summaries) only as the second, cross-check source, never as the only one.\n'
+        'Units: percentages as percentage points (4.85, not 0.0485); money per unit in the '
+        'quote currency in dollars, not cents (0.0812, not 8.12).\n'
+        + ('' if kind == 'deposit' else price)
+        + '- Include top-level quote_currency (actual trading ISO code) and income_currency '
+        '(ISO code shared by both annual per-unit income fields). Only supply income in '
+        'quote currency. Omit mismatched payouts unless you document the conversion with '
+        'dated sources and arithmetic. For foreign prices include top-level '
+        'quote_units_per_profile_currency as {"value": number, "pair": "USD per AUD", '
+        '"as_of": "YYYY-MM-DD", "source": "https://..."} using the actual quote per '
+        'investor currency, preferably central bank on price date or prior business day. '
+        'Use null for unknowns. Never guess or reverse the pair.\n'
+        + ('' if kind == 'deposit' else distributions)
+        + ('' if kind == 'security' else avoided_interest)
+        + '- gross_cash_yield_pct: only when the idea has no unit price (e.g. a fund or deposit '
+        'quoted as a yield); else null.\n'
+        '- round_trip_cost_pct: complete sourced brokerage + spreads, purchase taxes, levies and FX conversion '
+        'to buy and sell once on stated capital. Leave null if incomplete. For listed securities return '
+        'each documented_costs item even then. Verify applicability to this security, route and capital. '
+        'Use kind purchase_tax, brokerage, levy, fx_conversion or quoted_spread and side buy or sell '
+        '(full quoted spread once on buy). Use pct of capital OR fixed amount and ISO currency. '
+        'Exclude embedded fees and scenarios, never estimate. Explain each missing kind in notes.\n'
+        + ('' if kind == 'security' else savings)
+        + '- Only for perks layered on unchanged holdings set layered_benefit=true, leave '
+        'gross_cash_yield_pct and unit income null and explain retained income in notes. '
+        'Exclude account switches and mortgage offsets.\n'
+        '- Rank by effective rate on example capital. For marginal bands include sourced '
+        'cash_benchmark.tiers as ascending objects with required numeric up_to (cumulative balance, '
+        'explicit null only for an unlimited final band) '
+        'and rate_pct covering all capital. Keep headline in rate_pct. Omit tiers for flat rates.\n'
+        '- cash_benchmark: the best CURRENT ongoing, unconditional (no intro or bonus) cash '
+        'rate available to an investor in {jurisdiction}, from the bank\'s own rate page, with '
+        'its date. Never use an "illustrative" or "assumed" rate.\n'
+        '- policy_rate_pct: the current central-bank policy rate for {jurisdiction}, from the '
+        'central bank\'s own page, with the decision date.\n'
+        '- track_record: CHECK the proxy record named in the Returns & evidence notes against '
+        'its primary factsheet (do not choose a new proxy unless that one is unusable; say so '
+        'in "note"); all figures from one window.\n'
+        '- discrepancies: every key figure whose second source differs by more than 5%.\n'
+        'After short Markdown notes, give ONE fenced ```json block (under about 3,000 '
+        'characters; null for any figure you cannot source, never estimate) shaped exactly '
+        'like this, then the "## Sources" section:\n'
+        '{"price": {"value": 10.57, "source": "https://...", "as_of": "YYYY-MM-DD", "note": ""}, '
+        '"income_per_unit_trailing_12m": {"value": null, "source": "", "as_of": "", '
+        '"count": 12, "note": "ex-date amount; ..."}, '
+        '"income_per_unit_run_rate_annual": {...same keys...}, '
+        '"payments_per_year": {...}, "gross_cash_yield_pct": {...}, '
+        '"round_trip_cost_pct": {...}, "policy_rate_pct": {...}, '
+        '"documented_costs": [{"kind":"...", "side":"buy", "pct":null, "source":"https://...", "as_of":"YYYY-MM-DD"}], '
+        '"cash_benchmark": {"name": "", "rate_pct": null, "url": "https://...", '
+        '"as_of": "YYYY-MM-DD", "conditions": "ongoing, unconditional"}, '
+        '"track_record": {"name": "", "url": "https://...", "as_of": "YYYY-MM-DD", '
+        '"kind": "live|backtest|mixed", "currency": "", "start": "YYYY-MM", "end": "YYYY-MM", '
+        '"annualised_total_return_pct": null, "annualised_volatility_pct": null, '
+        '"max_drawdown_pct": null, "longest_drawdown_months": null, '
+        '"worst_calendar_year_pct": null, "same_period_cash_return_pct": null, '
+        '"sharpe_published": null, "sortino_published": null, "fees_included": true}, '
+        '"discrepancies": [{"field": "", "values": "", "sources": ""}]}'
+    )
+
 
 STEPS = [
     (
@@ -114,120 +244,7 @@ STEPS = [
     (
         'figures',
         'Key figures check',
-        'Build a verified data sheet of the numbers the calculator needs. Search the web for '
-        'each figure and rank sources: issuer distribution notices and factsheets, exchange '
-        'pages, and bank or central-bank pages first; use aggregator sites (yield trackers, '
-        'broker summaries) only as the second, cross-check source, never as the only one.\n'
-        'Units: percentages as percentage points (4.85, not 0.0485); money per unit in the '
-        'quote currency in dollars, not cents (0.0812, not 8.12).\n'
-        '- price: latest unit price or NAV, with its date.\n'
-        'Add tier "primary" to price when sourced directly. Price exception to the aggregator '
-        'rule: only for the latest unadjusted closing price of an exchange-listed security '
-        'when no exchange or issuer page shows a dated close, use tier "secondary". '
-        'Never use Adj Close, intraday quotes or conflicting primary evidence. Inside price '
-        'give value (number), source (https), as_of (YYYY-MM-DD), security (exchange:ticker), '
-        'currency (ISO matching quote_currency), basis ("unadjusted_close") and repeat all six '
-        'with second_ prefixes for a different vendor domain. Cite both actual observations '
-        'for the same listing, currency and trading date within the last seven days.\n'
-        'Keep both observations even if vendor two omits closing basis. Use second_basis '
-        '"unstated_last" with second_timestamp (displayed exchange-local HH:MM, LSE) '
-        'or second_end_of_day:true only for explicitly dated EOD data. Never infer EOD. '
-        'For conflicting primary evidence return null and explain. For listed securities '
-        'with null price give top-level price_unavailable_reason.\n'
-        '- Only for conventional unleveraged bond funds, include top-level duration from '
-        'the same issuer product page as NAV, within 31 days of today and NAV date. '
-        'Use {"kind":"effective","instrument":"bond_fund","ticker":"ticker in idea title",'
-        '"years":number,"source":"https://...","as_of":"YYYY-MM-DD"}. Omit unless issuer '
-        'reports effective duration. Never substitute maturity, spread duration or estimates.\n'
-        '- Include top-level quote_currency (actual trading ISO code) and income_currency '
-        '(ISO code shared by both annual per-unit income fields). Only supply income in '
-        'quote currency. Omit mismatched payouts unless you document the conversion with '
-        'dated sources and arithmetic. For foreign prices include top-level '
-        'quote_units_per_profile_currency as {"value": number, "pair": "USD per AUD", '
-        '"as_of": "YYYY-MM-DD", "source": "https://..."} using the actual quote per '
-        'investor currency, preferably central bank on price date or prior business day. '
-        'Use null for unknowns. Never guess or reverse the pair.\n'
-        '- income_per_unit_trailing_12m: list the most recent distribution declarations up to '
-        'the research date, one per payment period (12 for monthly, 4 for quarterly), '
-        'including a declared payout whose ex-date has passed but which is not paid yet. Put '
-        'every counted declaration in "note" as ex-date and amount, set "count" to the number '
-        'of declarations summed, and check that count equals payments_per_year (no 13th '
-        'month, no missing quarter). For confirmed skips keep the actual smaller count and '
-        'total only with an HTTPS issuer or exchange source covering the full trailing year '
-        'through as_of (research date). Include history_type ("issuer" or "exchange"), '
-        'coverage_start (YYYY-MM-DD), payments ([[ex-date YYYY-MM-DD, amount], ...]) and '
-        'skipped_months (YYYY-MM of each missed scheduled ex-date) inside the trailing object. '
-        'For variable per-unit securities only (never fixed coupons), include these fields even '
-        'at full count, skipped_months [], and variable_distribution true. Document any change '
-        'from longer periods with regime_start (first regular ex-date) and regime_source. '
-        'List exceptional components as exceptions [{date,amount,reason,source}] within payments. '
-        'Set january_ex_date only for a documented January slot moved to December. '
-        'Use dated HTTPS issuer/exchange evidence for each adjustment, cite dates in note. '
-        'If uncertain omit variable_distribution. For incomplete history explain missing evidence in discrepancies.\n'
-        '- income_per_unit_run_rate_annual: latest regular payout x payments per year, '
-        'excluding one-off, special or year-end top-up payouts (name them in "note").\n'
-        'Distribution exception: search issuer and exchange (including ASX) announcements '
-        'first. Only if declarations are unavailable and no primary evidence conflicts, '
-        'replace the trailing object with tier "secondary", source (https), security '
-        '(exchange:ticker), currency (quote ISO), payments (list of [YYYY-MM-DD ex-date '
-        'string, numeric cash per unit, special boolean or null if uncertain]). Repeat '
-        'source, security, currency and payments with second_ prefixes for another vendor '
-        'domain. Require identical trailing-year dates and amounts within 0.005 quote units '
-        'each. Leave run rate null. Code sums and annualises only a confirmed regular latest payment.\n'
-        '- Optional benefit_tax_treatment defaults to taxable. Only for avoided private '
-        'non-deductible interest use {"value":"avoided_private_cost","source":"https://...",'
-        '"as_of":"YYYY-MM-DD","note":"short tax reason for this investor"}. Prefer a tax '
-        'authority. Supply gross_cash_yield_pct and payments_per_year 0. Never use for '
-        'securities including US municipal bonds.\n'
-        '- gross_cash_yield_pct: only when the idea has no unit price (e.g. a fund or deposit '
-        'quoted as a yield); else null.\n'
-        '- round_trip_cost_pct: complete sourced brokerage + spreads, purchase taxes, levies and FX conversion '
-        'to buy and sell once on stated capital. Leave null if incomplete. For listed securities return '
-        'each documented_costs item even then. Verify applicability to this security, route and capital. '
-        'Use kind purchase_tax, brokerage, levy, fx_conversion or quoted_spread and side buy or sell '
-        '(full quoted spread once on buy). Use pct of capital OR fixed amount and ISO currency. '
-        'Exclude embedded fees and scenarios, never estimate. Explain each missing kind in notes.\n'
-        '- Only for monthly savings bonuses lost on withdrawals or insufficient net growth '
-        'include top-level withdrawal_condition with kind (no_withdrawals or balance_growth), '
-        'minimum_growth (monthly currency amount), interest_counts_toward_growth (boolean), '
-        'fallback_rate_pct (annual percent for failed month), source (issuer https URL), '
-        'as_of (YYYY-MM-DD). Use null for unknown or inapplicable fields. Verify comparison '
-        'dates and credit timing. Omit for deposit-only rules allowing immediate withdrawal.\n'
-        '- Only for perks layered on unchanged holdings set layered_benefit=true, leave '
-        'gross_cash_yield_pct and unit income null and explain retained income in notes. '
-        'Exclude account switches and mortgage offsets.\n'
-        '- Rank by effective rate on example capital. For marginal bands include sourced '
-        'cash_benchmark.tiers as ascending objects with required numeric up_to (cumulative balance, '
-        'explicit null only for an unlimited final band) '
-        'and rate_pct covering all capital. Keep headline in rate_pct. Omit tiers for flat rates.\n'
-        '- cash_benchmark: the best CURRENT ongoing, unconditional (no intro or bonus) cash '
-        'rate available to an investor in {jurisdiction}, from the bank\'s own rate page, with '
-        'its date. Never use an "illustrative" or "assumed" rate.\n'
-        '- policy_rate_pct: the current central-bank policy rate for {jurisdiction}, from the '
-        'central bank\'s own page, with the decision date.\n'
-        '- track_record: CHECK the proxy record named in the Returns & evidence notes against '
-        'its primary factsheet (do not choose a new proxy unless that one is unusable; say so '
-        'in "note"); all figures from one window.\n'
-        '- discrepancies: every key figure whose second source differs by more than 5%.\n'
-        'After short Markdown notes, give ONE fenced ```json block (under about 3,000 '
-        'characters; null for any figure you cannot source, never estimate) shaped exactly '
-        'like this, then the "## Sources" section:\n'
-        '{"price": {"value": 10.57, "source": "https://...", "as_of": "YYYY-MM-DD", "note": ""}, '
-        '"income_per_unit_trailing_12m": {"value": null, "source": "", "as_of": "", '
-        '"count": 12, "note": "ex-date amount; ..."}, '
-        '"income_per_unit_run_rate_annual": {...same keys...}, '
-        '"payments_per_year": {...}, "gross_cash_yield_pct": {...}, '
-        '"round_trip_cost_pct": {...}, "policy_rate_pct": {...}, '
-        '"documented_costs": [{"kind":"...", "side":"buy", "pct":null, "source":"https://...", "as_of":"YYYY-MM-DD"}], '
-        '"cash_benchmark": {"name": "", "rate_pct": null, "url": "https://...", '
-        '"as_of": "YYYY-MM-DD", "conditions": "ongoing, unconditional"}, '
-        '"track_record": {"name": "", "url": "https://...", "as_of": "YYYY-MM-DD", '
-        '"kind": "live|backtest|mixed", "currency": "", "start": "YYYY-MM", "end": "YYYY-MM", '
-        '"annualised_total_return_pct": null, "annualised_volatility_pct": null, '
-        '"max_drawdown_pct": null, "longest_drawdown_months": null, '
-        '"worst_calendar_year_pct": null, "same_period_cash_return_pct": null, '
-        '"sharpe_published": null, "sortino_published": null, "fees_included": true}, '
-        '"discrepancies": [{"field": "", "values": "", "sources": ""}]}',
+        _figures_task(),
     ),
 ]
 STEP_KEYS = [s[0] for s in STEPS]
@@ -237,7 +254,7 @@ OPTIONAL_STEPS = {'figures'}
 STAGES = ['Discovered'] + [s[1] for s in STEPS] + ['Executive summary']
 
 
-def profile_text(config):
+def profile_text(config, idea=None):
     p = config['profile']
     lines = [
         f'Jurisdiction / tax residence: {p["jurisdiction"]}',
@@ -250,11 +267,16 @@ def profile_text(config):
     if p.get('marginal_tax_rate') is not None:
         lines.append(f'Assumed marginal tax rate: {p["marginal_tax_rate"] * 100:.0f}% '
                      '(for after-tax comparisons)')
-    lines += [f'Constraint: {c}' for c in p['constraints']]
+    for constraint in p['constraints']:
+        if isinstance(constraint, dict):
+            if idea and _passive_kind(idea):
+                continue
+            constraint = constraint['owner_work']
+        lines.append(f'Constraint: {constraint}')
     return '\n'.join(lines)
 
 
-def instructions(config):
+def instructions(config, idea=None):
     return (
         'You are a sceptical, evidence-driven investment research analyst working for one '
         'private investor. You research ideas that may produce monthly or quarterly income. '
@@ -262,7 +284,7 @@ def instructions(config):
         'evidence from claims, always state downside and worst cases, and say plainly when an '
         'idea is unattractive. Cite sources by URL. Use dates for any market data. Never invent '
         'figures; write "unknown" when evidence is missing. This is research, not personal '
-        'financial advice.\n\nInvestor profile:\n' + profile_text(config)
+        'financial advice.\n\nInvestor profile:\n' + profile_text(config, idea)
     )
 
 
@@ -553,8 +575,40 @@ def _price_barrier(idea):
                   text, re.I))
 
 
+def _affo_candidate(idea):
+    description = ' '.join(str(idea.get(k, '')) for k in ('title', 'category', 'summary')).replace('_', ' ')
+    return bool(re.search(r'\b(?:reits?|realty|propert(?:y|ies)|real[ -]estate|real assets|'
+                          r'rent(?:s|al|als|ing|ed)?|leas(?:es?|ed|ing))\b', description, re.I))
+
+
+def _passive_kind(idea):
+    """Keep all owner instructions if the title and category are ambiguous."""
+    label = (idea['title'] + ' ' + str(idea.get('category', ''))).replace('_', ' ')
+    if re.search(r'\b(?:owner.operated|household|business(?:es)?|contracts?|rentals?|'
+                 r'driveway|car.share|home.share|share (?:a|my|your|spare)|rent out|lease out)\b',
+                 label, re.I):
+        return None
+    listed = re.search(r'\b(?:ASX|NYSE|NASDAQ|LSE|TSX|HKEX|SGX|NZX|XETRA):\s*[A-Z0-9.-]+\b',
+                       idea['title'], re.I)
+    if not listed and re.search(r'\b(?:rent|lease|leasing|renting|offset)\b', label, re.I):
+        return None
+    if listed or re.search(r'\b(?:funds?|etfs?|bonds?|notes?|shares?|stocks?|reits?)\b', label, re.I):
+        # A comparison or a bundle may need both sets of figures.
+        if re.search(r'\b(?:savings accounts?|term deposits?)\b', label, re.I):
+            return None
+        return 'security'
+    if re.search(r'\b(?:deposits?|savings|saver)\b', label, re.I):
+        if re.search(r'\b(?:mortgage|loans?|options?|trusts?|certificates?|energy|solar|electricity)\b',
+                     label, re.I):
+            return None
+        return 'deposit'
+    return None
+
+
 def step_prompt(config, idea, step_key, prior_notes, digest_text, web):
     _, label, task = STEPS[STEP_KEYS.index(step_key)]
+    if step_key == 'figures':
+        task = _figures_task(_passive_kind(idea))
     task = task.replace('{jurisdiction}', str(config['profile']['jurisdiction']))
     parts = [idea_brief(idea), f'Research date: {date.today().isoformat()}',
              f'Research stage: {label}\n{task}']
@@ -608,17 +662,17 @@ def step_prompt(config, idea, step_key, prior_notes, digest_text, web):
         parts.append(dividend_coverage.FORMAT + (
             'Use issuer earnings releases.' if step_key == 'mechanics' else
             'Independently transcribe from separate regulatory filings, not earnings releases.'))
-    if step_key == 'mechanics':
-        if idea.get('category') == 'options':
-            parts.append(expiry.FORMAT)
+    if step_key == 'mechanics' and idea.get('category') == 'options':
+        parts.append(expiry.FORMAT)
+    if step_key == 'mechanics' and _affo_candidate(idea):
         parts.append(affo.FORMAT + 'Use the latest issuer supplement for four consecutive quarters. '
                      'Return a single record and disclose any additional dividend sources.')
-    if step_key == 'evidence':
-        # Keep even prose and derived ratios out of the second extraction.
+    if step_key == 'evidence' and _affo_candidate(idea):
         parts.append(affo.EVIDENCE_FORMAT + 'Independently transcribe overlapping quarters from a '
                      'distinct earlier issuer supplement, including the oldest of the latest four. '
                      'Use multiple supplements where available.')
-    elif prior_notes:
+    # Keep even prose and derived ratios out of every independent extraction.
+    if step_key != 'evidence' and prior_notes:
         parts.append(
             'Notes from earlier stages (build on them, do not repeat them):\n'
             + '\n\n'.join(f'## {n["step"]}\n{expiry.prose(idea, n)[:4000]}' for n in prior_notes)
@@ -657,7 +711,7 @@ def step_prompt(config, idea, step_key, prior_notes, digest_text, web):
                 'due within 12 months, then annual common dividends. Separate buybacks and '
                 'undrawn facilities. Flag maturity timing and regulatory constraints. Missing '
                 'inputs make dependent results unknown.')
-    if step_key == 'practical':
+    if step_key == 'practical' and not _passive_kind(idea):
         parts.append(
             'For material owner work in any category, exclude passive investments. Start with '
             'a compact "Owner economics" block entirely within the first 3,000 characters '
@@ -686,7 +740,7 @@ def step_prompt(config, idea, step_key, prior_notes, digest_text, web):
             'or additional terms needed assuming continued participation on unchanged terms. '
             'If still underwater and ongoing benefit is zero or negative write never, '
             'if inputs are missing write unknown.')
-    elif step_key == 'playbook':
+    elif step_key == 'playbook' and not _passive_kind(idea):
         parts.append('Reuse the practical Owner economics scenario if present or explicitly '
                      'explain any change to its assumptions.')
     if web:
@@ -1454,29 +1508,29 @@ SUMMARY_SCHEMA = """{
  "sources": [{"title": "", "url": "https://..."}],
  "metrics_inputs": {
   "quote_currency": "ISO trading currency from key figures or null",
-  "income_currency": "ISO currency of both annual per-unit figures, must match quote or omit per-unit income",
+  "income_currency": "ISO for both annual amounts, must match quote or omit unit income",
   "quote_units_per_profile_currency": "copy exact key figures object (value, pair as quote per investor, as_of, source) or null",
-  "price": "number, currency units per unit (dollars, NOT cents) or null",
-  "capital": "number, example capital, default 100000",
-  "income_per_unit_trailing_12m": "number, dollars per unit paid in the last 12 months or null",
-  "income_per_unit_run_rate_annual": "number, dollars per unit per year at the current payout rate or null",
-  "payments_per_year": "number, e.g. 12 or 4",
-  "gross_cash_yield_pct": "number, % per YEAR before tax, only when there is no unit price (e.g. 8 for a credit fund, 14.4 for 1.2% per month of option premium), else null",
-  "round_trip_cost_pct": "number, % of capital to buy and sell once (complete sourced brokerage + spreads, purchase taxes, levies and FX conversion, null if incomplete)",
-  "holding_years": "number, assumed holding period, default 1",
-  "franking_company_tax_rate_pct": "number, e.g. 30, or 0 if unfranked",
-  "franked_share_pct": "number, 0-100",
+  "price": "number per unit",
+  "capital": "example amount, default 100000",
+  "income_per_unit_trailing_12m": "last 12 months per unit, include declared payouts whose ex-date has passed",
+  "income_per_unit_run_rate_annual": "per unit at current regular rate",
+  "payments_per_year": "number",
+  "gross_cash_yield_pct": "annual before tax only if no unit price, else null",
+  "round_trip_cost_pct": "% of capital to buy and sell once (complete sourced brokerage + spreads, purchase taxes, levies and FX conversion, null if incomplete)",
+  "holding_years": "default 1",
+  "franking_company_tax_rate_pct": "0 if unfranked",
+  "franked_share_pct": "0-100",
   "payoff_type": "linear|short_option",
-  "input_sources": {"field name": "https://... primary source of a figure above, only when the notes cite one for it"},
-  "cash_benchmark": {"name": "", "rate_pct": "number, % per year", "url": "https://...", "conditions": "must be an ongoing, unconditional rate"},
-  "stress_scenarios": [{"name": "period and fund/predecessor/proxy", "basis": "price|total_return|unknown", "capital_change_pct": "number, e.g. -20", "income_change_pct": "number or null"}],
-  "track_record": {"name": "proxy index/ETF/fund closest to the idea", "url": "https://...",
-   "kind": "live|backtest|mixed", "currency": "e.g. USD", "start": "YYYY-MM", "end": "YYYY-MM",
-   "annualised_total_return_pct": "number, after fund fees, before investor tax, or null",
-   "annualised_volatility_pct": "number or null", "max_drawdown_pct": "number, negative, e.g. -28.9, or null",
-   "longest_drawdown_months": "number or null", "worst_calendar_year_pct": "number or null",
-   "same_period_cash_return_pct": "number, % per year T-bill/cash in the record's currency over the SAME window, or null",
-   "sharpe_published": "number or null", "sortino_published": "number or null", "fees_included": true}
+  "input_sources": {"field name": "https://... primary source cited in notes only"},
+  "cash_benchmark": {"name": "", "rate_pct": "annual", "url": "https://...", "conditions": ""},
+  "stress_scenarios": [{"name": "", "basis": "price|total_return|unknown", "capital_change_pct": "number", "income_change_pct": "number"}],
+  "track_record": {"name": "", "url": "https://...", "kind": "live|backtest|mixed",
+   "currency": "", "start": "YYYY-MM", "end": "YYYY-MM",
+   "annualised_total_return_pct": "after fund fees, before investor tax",
+   "annualised_volatility_pct": "number", "max_drawdown_pct": "negative",
+   "longest_drawdown_months": "number", "worst_calendar_year_pct": "number",
+   "same_period_cash_return_pct": "annual", "sharpe_published": "number",
+   "sortino_published": "number", "fees_included": true}
  }
 }"""
 
@@ -1523,7 +1577,7 @@ def summary_prompt(idea, notes, figures=None, profile=None):
         'proposed implementation; every figure must come from the same window (never mix '
         'periods); same_period_cash_return_pct is cash/T-bills over that window in the '
         "record's currency, not today's rate (put-write and buy-write index returns already "
-        'include collateral interest); null when unknown, never estimate; set track_record '
+        'include collateral interest). Set track_record '
         'to null if the notes name no record.\n'
         + ('For indicative prices label all dependent figures indicative and cite both vendors. '
         'In one_liner explicitly say unverified market price for indicative or missing prices '
@@ -1541,8 +1595,7 @@ def summary_prompt(idea, notes, figures=None, profile=None):
            + 'Other primary figures in <key_figures> require a primary source '
            'and a date. Copy metrics_inputs (price, income per unit, payments, costs, '
            'cash_benchmark, track_record) from key_figures first; a figure there with a source '
-           'is not "unknown", so do not list it as an open question. A declared payout whose '
-           'ex-date has passed counts toward the trailing 12 months. Key figures replace any '
+           'is not "unknown", so do not list it as an open question. Key figures replace any '
            '"illustrative", "assumed" or remembered rates in the research notes, and '
            'verdict_reason must use the sourced cash benchmark from key_figures when there is '
            'one. Give input_sources only for figures you took from elsewhere with their own '
@@ -1572,23 +1625,24 @@ def summary_prompt(idea, notes, figures=None, profile=None):
         'total_return for losses including income or premiums, unknown if unclear. '
         'Use null for undocumented income changes. Sourced drawdowns are allowed even for '
         'options. Keep illustrative expiry scenarios out of metrics_inputs.')
-    task += (
-        ' For material owner work only (exclude passive investments), copy each material practical '
-        'Owner economics scenario into income.example with assumptions, recurring cash, '
-        'year-one and ongoing incremental cash, hourly return and benefit after labour. '
-        'Never mix scenarios or invent a rate: copy the labelled after-tax personal assumption '
-        'from practical only and mark unsupported results unknown. Preserve business yield '
-        'after a market manager’s wage, never deduct the same hours twice, keep imputed '
-        'labour out of gross_cash_yield_pct and metrics_inputs, and explain in verdict_reason '
-        'whether the result after labour warrants the workload and residual risks. '
-        'For contracts use one compact clause in verdict_reason for year-one versus ongoing '
-        'benefit and cash versus after-labour payback year and renewal count by region or case. '
-        'Qualify any pilot accordingly. Explain an illustrative time-only loss without calling '
-        'it a cash loss or automatically downgrading. Put workings, initial-term result, '
-        'term alongside exit rights and separate conditional year-one incentive effect '
-        '(eligibility and tax caveats, excluded from base and recurring income) in income.example. '
-        'Recovery assumes continued participation and unchanged provider terms. '
-        'Do not infer lock-in from term length alone.')
+    if not _passive_kind(idea):
+        task += (
+            ' For material owner work only (exclude passive investments), copy each material practical '
+            'Owner economics scenario into income.example with assumptions, recurring cash, '
+            'year-one and ongoing incremental cash, hourly return and benefit after labour. '
+            'Never mix scenarios or invent a rate: copy the labelled after-tax personal assumption '
+            'from practical only and mark unsupported results unknown. Preserve business yield '
+            'after a market manager’s wage, never deduct the same hours twice, keep imputed '
+            'labour out of gross_cash_yield_pct and metrics_inputs, and explain in verdict_reason '
+            'whether the result after labour warrants the workload and residual risks. '
+            'For contracts use one compact clause in verdict_reason for year-one versus ongoing '
+            'benefit and cash versus after-labour payback year and renewal count by region or case. '
+            'Qualify any pilot accordingly. Explain an illustrative time-only loss without calling '
+            'it a cash loss or automatically downgrading. Put workings, initial-term result, '
+            'term alongside exit rights and separate conditional year-one incentive effect '
+            '(eligibility and tax caveats, excluded from base and recurring income) in income.example. '
+            'Recovery assumes continued participation and unchanged provider terms. '
+            'Do not infer lock-in from term length alone.')
     task += (
         ' Use Decision-critical figures from risks and playbook. In kill_criteria copy each '
         'numeric exit threshold exactly with its current measured value and date from the '
